@@ -7,6 +7,8 @@ has_roles/status/allowed_ips, so a change to any of those on a user has to
 invalidate every cache entry for that user, or a revoked role (etc.) stays
 silently honored until the cache entry's TTL expires."""
 
+import asyncio
+
 import arc
 
 # Case-insensitive — checked against the lowercased, stripped value below,
@@ -63,3 +65,39 @@ async def invalidate_cache_on_change(ctx):
     )
     if changed:
         await arc.authn.invalidate_user_cache(ctx.new["id"])
+
+
+_CACHED_FIELDS = ("has_roles", "status", "allowed_ips")
+_COMMIT_CLEAR_ATTEMPTS = 3
+
+
+@arc.relay.after_commit
+async def invalidate_cache_after_commit(ctx):
+    """The second invalidation, once the change is DURABLE.
+
+    after_save (above) clears the caches inside the write, before the transaction commits. A request
+    that lands between that clear and the commit still reads the OLD row from Postgres and
+    re-caches the old roles/status/allowed_ips for the rest of the session's TTL. Clearing again
+    after the commit closes the window: from here on any read sees the new row.
+
+    Kept alongside the pre-commit clear on purpose: that one makes a Redis failure roll the write
+    back, so a change never commits with a cache it could not clear. This one cannot roll anything
+    back (relay logs and swallows after_commit errors), so it retries a few times and logs loudly if
+    Redis stays unreachable, because then a stale entry can survive until its TTL."""
+    if ctx.old is None or ctx.new is None:
+        return  # a new user has no cache entries; a delete is not a role/status change
+    if not any(ctx.old.get(field) != ctx.new.get(field) for field in _CACHED_FIELDS):
+        return
+    for attempt in range(1, _COMMIT_CLEAR_ATTEMPTS + 1):
+        try:
+            await arc.authn.invalidate_user_cache(ctx.new["id"])
+            return
+        except Exception as exc:  # noqa: BLE001 - after_commit cannot fail the write; retry, then report
+            if attempt == _COMMIT_CLEAR_ATTEMPTS:
+                arc.relay.log(
+                    f"authn: could not clear the session/key cache for user {ctx.new['id']} after commit "
+                    f"({type(exc).__name__}: {exc}); a stale entry may be honored until its TTL",
+                    level="error",
+                )
+                return
+            await asyncio.sleep(0.2 * attempt)
