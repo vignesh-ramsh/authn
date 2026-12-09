@@ -1,5 +1,7 @@
 [plugin]
 name = "authn"
+title = "Authentication"
+description = "Sign-in, sessions, roles and access keys."
 version = "0.1.0"
 capability = "authn"
 requires = ["pgdb", "relay"]
