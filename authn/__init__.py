@@ -766,6 +766,42 @@ class AuthnProvider:
     # Returns None (never raises) on any failure to authenticate — that's
     # the documented contract, identity_middleware doesn't wrap this call.
     # ------------------------------------------------------------------ #
+    async def health(self) -> dict:
+        """The standard report (admin/_health.py describes it): the figures the Health page shows for sign-in,
+        counted in one query. Active users are those with status Active; sessions and access keys count only
+        what still works (not revoked, not expired)."""
+        now = arc.tz.utcnow()
+        try:
+            row = await arc.relay.sql_one(
+                "SELECT "
+                '(SELECT count(*) FROM "_users" WHERE status = $1) AS users, '
+                '(SELECT count(*) FROM "_roles") AS roles, '
+                '(SELECT count(*) FROM "_sessions" WHERE revoked_at IS NULL AND expires_at > $2) AS sessions, '
+                '(SELECT count(*) FROM "_access_keys" WHERE revoked_at IS NULL '
+                "AND (expires_at IS NULL OR expires_at > $2)) AS access_keys",
+                "Active",
+                now,
+            )
+        except Exception as exc:  # noqa: BLE001 - a database that does not answer is the finding, shown on the page
+            return {
+                "ok": False,
+                "error": str(exc),
+                "summary": "Sign-in, roles and access keys.",
+                "checks": [{"label": "Accounts database", "status": "down", "detail": str(exc)}],
+            }
+        row = row or {}
+        return {
+            "ok": True,
+            "summary": "Sign-in, roles and access keys.",
+            "checks": [{"label": "Accounts database", "status": "ok", "detail": "Answers"}],
+            "metrics": [
+                {"label": "Active users", "value": int(row.get("users") or 0), "hint": "Users whose status is Active"},
+                {"label": "Roles", "value": int(row.get("roles") or 0)},
+                {"label": "Active sessions", "value": int(row.get("sessions") or 0), "hint": "Signed in now: not signed out, not expired"},
+                {"label": "Access keys", "value": int(row.get("access_keys") or 0), "hint": "Not revoked, not expired"},
+            ],
+        }
+
     async def resolve_identity(self, scope: dict) -> Identity | None:
         # API keys stay on their own header (X-API-Key) — a deliberately
         # different, non-cookie transport for programmatic/non-browser
