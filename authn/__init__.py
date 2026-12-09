@@ -786,13 +786,11 @@ class AuthnProvider:
             return {
                 "ok": False,
                 "error": str(exc),
-                "summary": "Sign-in, roles and access keys.",
                 "checks": [{"label": "Accounts database", "status": "down", "detail": str(exc)}],
             }
         row = row or {}
         return {
             "ok": True,
-            "summary": "Sign-in, roles and access keys.",
             "checks": [{"label": "Accounts database", "status": "ok", "detail": "Answers"}],
             "metrics": [
                 {"label": "Active users", "value": int(row.get("users") or 0), "hint": "Users whose status is Active"},
