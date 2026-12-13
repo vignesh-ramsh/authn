@@ -161,6 +161,10 @@ DEFAULT_ACCESS_KEY_CACHE_TTL_SECONDS = 3600
 # review-2026-07-14.md P1) and last_used_at doesn't need per-request precision.
 ACCESS_KEY_TOUCH_THROTTLE_SECONDS = 300
 
+# The same, for a session's last_seen_at: written at most once a minute per session, so a session in use never
+# drops out of the Admin's "online now" (seen within the last 5 minutes, admin/api/sessions_api.py).
+SESSION_TOUCH_THROTTLE_SECONDS = 60
+
 
 @dataclass(frozen=True)
 class Identity:
@@ -296,12 +300,12 @@ class AuthnProvider:
         self._rate_local: dict[str, tuple[int, float]] = {}
         self._rate_pruner = Pruner(threshold=_FALLBACK_DICT_PRUNE_THRESHOLD)
         self._rate_lock = asyncio.Lock()
-        # Same per-process fallback shape, for the last_used_at write
-        # throttle below, when redix is absent.
+        # When this process last let a last_used_at / last_seen_at write through, per throttle key (see
+        # _should_touch): the whole throttle without redix, a first check before redix with it.
         self._touch_local: dict[str, float] = {}
         self._touch_pruner = Pruner(threshold=_FALLBACK_DICT_PRUNE_THRESHOLD)
         # Strong references to fire-and-forget background tasks (the
-        # last_used_at write) — asyncio only holds a WEAK reference to a
+        # last_used_at / last_seen_at writes) — asyncio only holds a WEAK reference to a
         # task via the event loop, so a task with nothing else referencing
         # it can be garbage-collected mid-flight and silently cancelled.
         self._background_tasks: set[asyncio.Task] = set()
@@ -726,27 +730,33 @@ class AuthnProvider:
     # attached to the table itself, not to any particular Python call path.
     # ------------------------------------------------------------------ #
     async def _should_touch_last_used(self, access_key_id: str) -> bool:
-        throttle_key = f"access_key_touch:{access_key_id}"
-        if self._redix is not None:
-            try:
-                if await self._redix.get(throttle_key):
-                    return False
-                await self._redix.set(throttle_key, "1", ex=ACCESS_KEY_TOUCH_THROTTLE_SECONDS)
-                return True
-            except Exception as exc:
-                # A bookkeeping write is the last thing worth failing a
-                # request over — skip the touch entirely this round.
-                _logger.warning("last_used_at throttle check failed (%s) — skipping touch", exc)
-                return False
+        return await self._should_touch(
+            f"access_key_touch:{access_key_id}", ACCESS_KEY_TOUCH_THROTTLE_SECONDS
+        )
+
+    async def _should_touch(self, throttle_key: str, seconds: int) -> bool:
+        """True at most once per `seconds` for `throttle_key`: across processes with redix, per process without.
+        This process's own last answer is checked first, so most requests decide in memory, without redix."""
         now = time.monotonic()
+        # The longest interval: an entry is kept as long as any check may still need it.
         self._touch_pruner.prune(
             self._touch_local, lambda t: now - t >= ACCESS_KEY_TOUCH_THROTTLE_SECONDS, now
         )
-        last = self._touch_local.get(access_key_id, 0.0)
-        if now - last < ACCESS_KEY_TOUCH_THROTTLE_SECONDS:
+        if now - self._touch_local.get(throttle_key, float("-inf")) < seconds:
             return False
-        self._touch_local[access_key_id] = now
-        return True
+        self._touch_local[throttle_key] = now
+        if self._redix is None:
+            return True
+        try:
+            if await self._redix.get(throttle_key):
+                return False
+            await self._redix.set(throttle_key, "1", ex=seconds)
+            return True
+        except Exception as exc:
+            # A bookkeeping write is the last thing worth failing a
+            # request over — skip the touch entirely this round.
+            _logger.warning("%s throttle check failed (%s) — skipping touch", throttle_key.split(":")[0], exc)
+            return False
 
     async def _touch_last_used(self, access_key_id: str) -> None:
         # Fire-and-forget from resolve_identity's perspective — a write
@@ -759,6 +769,23 @@ class AuthnProvider:
             arc.relay.log(
                 f"authn: failed to update access key last_used_at: {exc}", level="warning"
             )
+
+    # last_seen_at of a session: the same throttled, raw, fire-and-forget write, for the Admin's "Last seen" and
+    # "online now". _sessions has no audit trigger, so it adds no history rows either.
+    async def _touch_session(self, token_hash: str) -> None:
+        if not await self._should_touch(f"session_touch:{token_hash}", SESSION_TOUCH_THROTTLE_SECONDS):
+            return
+        self._spawn(self._write_session_seen(token_hash))
+
+    async def _write_session_seen(self, token_hash: str) -> None:
+        try:
+            await arc.relay.sql(
+                'UPDATE "_sessions" SET last_seen_at = $1 WHERE token_hash = $2 AND revoked_at IS NULL',
+                arc.tz.utcnow(),
+                token_hash,
+            )
+        except Exception as exc:
+            arc.relay.log(f"authn: failed to update session last_seen_at: {exc}", level="warning")
 
     # ------------------------------------------------------------------ #
     # Identity resolution — the contract gateway's identity_middleware
@@ -834,6 +861,7 @@ class AuthnProvider:
                 cached.get("allowed_ips"), scope
             ):
                 return None
+            await self._touch_session(token_hash)
             return Identity(
                 user_id=cached["user_id"],
                 email=cached["email"],
@@ -879,6 +907,7 @@ class AuthnProvider:
 
         if user["status"] != "Active" or not self._authorize(user.get("allowed_ips"), scope):
             return None
+        await self._touch_session(token_hash)
         return Identity(user_id=user_id, email=user["email"], roles=roles, auth_method="session")
 
     async def _resolve_api_key(self, api_key_header: bytes, scope: dict) -> Identity | None:
@@ -1051,6 +1080,7 @@ def register(kernel: Any) -> None:
         "that get a 503 'try again' answer. A server short of memory can use `{\"memory_mb\": 19, \"time_cost\": "
         "2, \"parallelism\": 1}`. Read when ARC starts. Existing passwords keep working and are saved again with "
         "the new numbers the next time their owner logs in.",
+        applies="restart",
     )
     kernel.settings.declare(
         THROTTLE_KEY,
@@ -1063,6 +1093,7 @@ def register(kernel: Any) -> None:
         "office sharing one address is not affected. `failure_delay_ms` is a short pause before ANY failed "
         "login is answered, whether the account exists or not (0 turns it off). Addresses in "
         "`gateway_rate_limit_exempt` are not limited. Read when ARC starts.",
+        applies="restart",
     )
     kernel.settings.declare(
         PUBLIC_URL_KEY,

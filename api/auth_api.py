@@ -360,6 +360,7 @@ async def login(
                 "expires_at": expires_at,
                 "ip_address": client_ip,
                 "user_agent": (headers or {}).get("user-agent"),
+                "last_seen_at": arc.tz.utcnow(),
             },
         )
     return _session_response(
@@ -559,6 +560,7 @@ async def impersonate_consume(ticket: str) -> Any:
             "token_hash": arc.hash(token),
             "session_type": "Fixed",
             "expires_at": expires_at,
+            "last_seen_at": arc.tz.utcnow(),
         },
     )
     return _session_response({"ok": True}, token=token, ttl_seconds=ttl)
@@ -761,6 +763,7 @@ async def refresh(cookies: dict[str, str] | None = None) -> dict:
             "token_hash": arc.hash(new_token),
             "session_type": session["session_type"],
             "expires_at": expires_at,
+            "last_seen_at": arc.tz.utcnow(),
         },
     )
     return _session_response({"ok": True}, token=new_token, ttl_seconds=ttl)
