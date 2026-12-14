@@ -1081,6 +1081,7 @@ def register(kernel: Any) -> None:
         "2, \"parallelism\": 1}`. Read when ARC starts. Existing passwords keep working and are saved again with "
         "the new numbers the next time their owner logs in.",
         applies="restart",
+        check=parse_config,
     )
     kernel.settings.declare(
         THROTTLE_KEY,
@@ -1094,15 +1095,18 @@ def register(kernel: Any) -> None:
         "login is answered, whether the account exists or not (0 turns it off). Addresses in "
         "`gateway_rate_limit_exempt` are not limited. Read when ARC starts.",
         applies="restart",
+        check=parse_throttle_config,
     )
     kernel.settings.declare(
         PUBLIC_URL_KEY,
+        type=str,
         doc="The web address people use to reach this ARC, for example `https://erp.example.com`. ARC puts it in "
         "the links it emails, such as password-reset links, and in 'browse as' links. Leave it empty only if "
         "you use neither.",
     )
     kernel.settings.declare(
         CSRF_SECRET_KEY, secret=True,
+        type=str,
         doc="A private key ARC uses to protect signed-in browsers from cross-site request forgery (another website "
         "tricking your browser into sending a request). ARC creates it by itself the first time it starts, so "
         "you normally never set it."
