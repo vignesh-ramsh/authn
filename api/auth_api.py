@@ -46,7 +46,7 @@ def _profile(user: dict) -> dict:
         "email": user["email"],
         "username": user.get("username"),
         "full_name": user.get("full_name"),
-        "theme": user.get("theme") or "Daylight",
+        "theme": user.get("theme") or "Paper",
     }
 
 
