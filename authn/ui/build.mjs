@@ -47,12 +47,14 @@ hashedFiles.push(`/authn/${cssName}`);
 // Leaf modules (nothing here imports main.js, and none of them import each other) get their
 // final names before main.js's own import specifiers are rewritten and main.js is hashed in turn.
 let mainJs = readFileSync(join(dist, "main.js"), "utf8");
+let iconsName = "";
 for (const name of readdirSync(dist)) {
   if (!name.endsWith(".js") || name === "main.js") continue;
   const content = readFileSync(join(dist, name), "utf8");
   if (/^\s*import\s/m.test(content)) throw new Error(`${name} imports another module; build.mjs only handles leaf modules besides main.js`);
   const newName = hashedName(name, content);
   renameSync(join(dist, name), join(dist, newName));
+  if (name === "icons.js") iconsName = newName;
   hashedFiles.push(`/authn/${newName}`);
   mainJs = mainJs.replaceAll(`"./${name}"`, `"./${newName}"`);
 }
@@ -69,6 +71,11 @@ writeFileSync(join(dist, "index.html"), html);
 // after the console) points at them, and gateway serves fixed names no-cache, so a change still
 // shows up.
 for (const name of ["icon-192.png", "icon-512.png"]) copyFileSync(join(src, name), join(dist, name));
+
+// ARC's logo as a file, from the same SVG the sign-in page draws, so other pages (the admin
+// console's sidebar) show the very same picture. A fixed name for the same reason as the icons.
+const { ARC_LOGO_SVG } = await import(new URL(`./dist/${iconsName}`, import.meta.url).href);
+writeFileSync(join(dist, "logo.svg"), ARC_LOGO_SVG.replace(' aria-hidden="true"', ""));
 
 // The service worker: a fixed name too (its address is its identity), with this build's file
 // list and a version that changes whenever the page or any of those files does.
