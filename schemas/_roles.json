@@ -5,6 +5,7 @@
     {"id": "AA01", "name": "name", "type": "STRING", "length": 100, "required": true, "unique": true},
     {"id": "AA02", "name": "description", "type": "TEXT"},
     {"id": "AA03", "name": "created_by", "type": "STRING", "length": 255},
-    {"id": "AA04", "name": "updated_by", "type": "STRING", "length": 255}
+    {"id": "AA04", "name": "updated_by", "type": "STRING", "length": 255},
+    {"id": "AA05", "name": "enable_mfa", "type": "BOOLEAN", "required": true, "default": false}
   ]
 }

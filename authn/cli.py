@@ -234,6 +234,8 @@ def set_status(
             payload["failed_login_count"] = 0
             payload["locked_until"] = None
         await arc.relay.save("_users", payload)
+        if normalized == "Active":
+            await arc.authn.clear_login_failures(user)
         console.print(f"[bold green]{user['email']}: status set to {normalized}.[/bold green]")
 
     with _friendly_errors():
@@ -315,6 +317,7 @@ def set_password(email: str = typer.Option(..., "--email")) -> None:
             },
             by=_cli_principal(),  # see create_user's own comment
         )
+        await arc.authn.clear_login_failures(user)
         revoked = await arc.authn.revoke_user_sessions(user["id"], by=_cli_principal())
         console.print(
             f"[bold green]{user['email']}: password updated, {revoked} active session(s) revoked.[/bold green]"

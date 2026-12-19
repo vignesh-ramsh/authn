@@ -14,6 +14,7 @@ built yet", not a new one.
 
 import asyncio
 import secrets
+from datetime import datetime
 from typing import Any
 
 import arc
@@ -22,13 +23,19 @@ from authn import (
     KEY_PREFIX_LEN,
     MAX_IDENTIFIER_LENGTH,
     MAX_LOGIN_PASSWORD_LENGTH,
+    MFA_INCIDENT_ACTOR,
+    MFA_NONCE_MAX_LEN,
+    MFA_PUBLIC_KEY_MAX_LEN,
+    MFA_SIGNATURE_MAX_LEN,
     SUPERUSER_ROLE_NAME,
+    UI_PREFIX,
     PasswordPolicyError,
     PasswordTooLongError,
     _ip_allowed,
     check_password_length,
     has_roles_subset,
     validate_password_strength,
+    verify_signing_key_signature,
 )
 from authn.hashing import HashingBusy
 
@@ -179,6 +186,11 @@ async def _authenticate_credentials(
         username = username.strip().lower()
         lookup, identifier = {"username": username}, username
 
+    # The typed name's own attempt counter (_login_failures), kept the same way whether or not the
+    # name has an account, so what it tells the sign-in page ("2 of 3 attempts left", "locked for
+    # 14 minutes") is the same for both.
+    failure_key = arc.authn.login_failure_key(email=email) if email else arc.authn.login_failure_key(username=username)
+
     # An address that has failed too many logins in this window (authn_login_throttle) is turned
     # away here, before the lookup and before any hashing is spent on it. Only FAILURES count
     # against it, so an office of hundreds behind one address, who nearly all succeed, never meets
@@ -202,6 +214,12 @@ async def _authenticate_credentials(
             "too many login attempts, try again shortly", status=429, code="rate_limited"
         )
 
+    # A locked name is turned away before the lookup and before any hashing, real or made up alike:
+    # nothing about the account is consulted, so nothing about it can show.
+    name_locked_until = await arc.authn.login_failure_lock(failure_key)
+    if name_locked_until is not None:
+        await _reject_credentials(client_ip, locked_until=name_locked_until)
+
     # Internal use only — verified against, never returned directly
     # (see _profile()'s own curated shape below, the only thing a caller
     # ever hands back).
@@ -221,7 +239,7 @@ async def _authenticate_credentials(
     )
 
     if user is None:
-        await _reject_credentials(client_ip)
+        await _reject_credentials(client_ip, failure_key=failure_key)
 
     # A lock that has already expired clears the strike counter before this
     # attempt is evaluated — otherwise a single wrong password right after
@@ -250,8 +268,10 @@ async def _authenticate_credentials(
         # wrong password, locked, inactive) — a distinct message per case
         # is itself an account-enumeration/state-disclosure oracle (docs
         # review-2026-07-14.md S3). A genuinely locked/inactive user sees the same
-        # message as a wrong password, by design.
-        await _reject_credentials(client_ip)
+        # message as a wrong password, by design. The name's counter goes down for every one
+        # of these, the right password on a locked account included: counting only wrong
+        # passwords would let a guesser tell the right one by the counter not moving.
+        await _reject_credentials(client_ip, failure_key=failure_key)
 
     update = {
         "id": user["id"],
@@ -269,17 +289,34 @@ async def _authenticate_credentials(
         except HashingBusy:
             pass
     await arc.relay.save("_users", update)
+    await arc.authn.clear_login_failures(user)
     return user
 
 
-async def _reject_credentials(client_ip: str | None) -> None:
+async def _reject_credentials(
+    client_ip: str | None, *, failure_key: str | None = None, locked_until: datetime | None = None
+) -> None:
     """Every failed login ends here - unknown account, wrong password, locked, inactive - and is
     treated identically: counted against the source address's failure budget, held for the same
     pause, answered with the same message. Any difference between the cases (a longer pause for an
-    unknown account, say) would let a caller tell which accounts exist."""
+    unknown account, say) would let a caller tell which accounts exist.
+
+    With `failure_key` it is also counted against the typed name, and the answer carries what the
+    sign-in page shows (attempts left out of how many, or how long the name is locked); with
+    `locked_until` the name was already locked and is answered as such. Both are the same for a
+    name with an account and one without, which is what makes them safe to send."""
     await arc.authn.login_throttle.record_failure(client_ip)
+    state = None
+    if locked_until is not None:
+        state = arc.authn.lock_state(locked_until)
+    elif failure_key is not None:
+        state = await arc.authn.record_login_failure(failure_key)
     await arc.authn.login_throttle.pause()
-    arc.relay.throw("invalid credentials", status=401, code="invalid_credentials")
+    if state is not None and state["retry_after"]:
+        arc.relay.throw(
+            "too many failed sign-in attempts, try again later", status=429, code="login_locked", extra=state
+        )
+    arc.relay.throw("invalid credentials", status=401, code="invalid_credentials", extra=state)
 
 
 def _check_allowed_source(user: dict, client_ip: str | None) -> None:
@@ -302,22 +339,18 @@ def _check_allowed_source(user: dict, client_ip: str | None) -> None:
         )
 
 
-@arc.relay.whitelist(methods=["POST"], roles=["Guest"], path="/login")
-async def login(
-    email: str | None = None,
-    username: str | None = None,
+async def _mint_session(
+    user: dict,
+    session_type: str,
+    client_ip: str | None,
+    headers: dict[str, str] | None,
     *,
-    password: str,
-    session_type: str = "Fixed",
-    client_ip: str | None = None,
-    headers: dict[str, str] | None = None,
+    mfa_method: str = "None",
 ) -> dict:
-    if session_type not in ("Fixed", "Extended"):
-        arc.relay.throw("session_type must be 'Fixed' or 'Extended'", code="bad_session_type")
-
-    user = await _authenticate_credentials(email, username, password, client_ip)
-    _check_allowed_source(user, client_ip)
-
+    """The actual session-minting block — max_sessions enforced and a
+    real session row created. Shared by login() (no MFA in the way) and
+    verify_mfa() (MFA passed), so the cap and the race guard around it
+    are written once, not kept in sync by hand between two call sites."""
     # Count-then-insert is a race without this: two concurrent logins for
     # the same user could both see "under the cap" and both insert,
     # exceeding max_sessions (docs/review-2026-07-14.md L4). Same lock() primitive
@@ -361,12 +394,128 @@ async def login(
                 "ip_address": client_ip,
                 "user_agent": (headers or {}).get("user-agent"),
                 "last_seen_at": arc.tz.utcnow(),
+                "mfa_method": mfa_method,
             },
         )
     return _session_response(
         _profile(user),
         token=token,
         ttl_seconds=ttl,
+    )
+
+
+@arc.relay.whitelist(methods=["POST"], roles=["Guest"], path="/login")
+async def login(
+    email: str | None = None,
+    username: str | None = None,
+    *,
+    password: str,
+    session_type: str = "Fixed",
+    client_ip: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> dict:
+    if session_type not in ("Fixed", "Extended"):
+        arc.relay.throw("session_type must be 'Fixed' or 'Extended'", code="bad_session_type")
+
+    user = await _authenticate_credentials(email, username, password, client_ip)
+    _check_allowed_source(user, client_ip)
+
+    if await arc.authn.mfa_required_for(user):
+        # No session yet — the caller signs this challenge and hands it
+        # (plus the new public key, only if enroll is true) to
+        # verify_mfa() below, which is what actually mints one.
+        nonce = await arc.authn.issue_mfa_challenge(user["id"], session_type)
+        return {
+            "mfa_required": True,
+            "method": "signing_key",
+            "challenge": nonce,
+            "enroll": user["signing_public_key"] is None,
+            # Safe to hand back here specifically: the password already checked
+            # out above, so there's no enumeration oracle in it — the browser
+            # needs it to key its locally-stored signing key by account.
+            "email": user["email"],
+            # The account's row id (UUIDv7): names the .arcid backup file, and is written into it
+            # so an import can check the file belongs to this account — not the email, which a
+            # file name left lying in a Downloads folder would otherwise give away.
+            "user_id": str(user["id"]),
+            # The challenge's lifetime (authn_mfa_challenge_ttl_seconds), relative rather than an
+            # absolute time so a device clock that is off doesn't matter: the sign-in page counts
+            # it down while someone picks a backup file, and starts over when it runs out.
+            "expires_in": arc.authn.mfa_challenge_ttl_seconds(),
+        }
+
+    return await _mint_session(user, session_type, client_ip, headers)
+
+
+@arc.relay.whitelist(methods=["POST"], roles=["Guest"], path="/login/verify-mfa")
+async def verify_mfa(
+    challenge: str,
+    signature: str,
+    public_key: str | None = None,
+    *,
+    client_ip: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> dict:
+    """The second step of a signing-key login — consumes the challenge
+    login()'s mfa_required response handed back, verifies the browser's
+    Ed25519 signature over its nonce, and only then mints the session
+    login() would have minted directly had MFA not been required.
+
+    Enrollment and an ordinary login share this one endpoint; which mode
+    a challenge resolves to is read off `_users.signing_public_key` at
+    verify time, not stored on the challenge itself. A null key means
+    this is the user's first key (or a Rotate cleared it) — `public_key`
+    here is the new key being proven and trusted for the first time. A
+    key already on file means an ordinary login, and `public_key` must
+    be omitted: the client already proved possession at enrollment and
+    has nothing left to send but the signature. Sending one anyway, now
+    that a key already exists, isn't treated as a validation mistake —
+    it's exactly what a swapped-in key looks like, so it's handled as a
+    live security incident instead (flag the account, end every session
+    it has right now), not a declined login.
+
+    Consumes the challenge up front, win or lose — a wrong signature (or
+    an incident) is a login failure, same one-shot-per-attempt posture
+    as a wrong password; the caller goes back to /login for a fresh
+    challenge rather than retrying this one."""
+    if (
+        len(challenge) > MFA_NONCE_MAX_LEN
+        or len(signature) > MFA_SIGNATURE_MAX_LEN
+        or len(public_key or "") > MFA_PUBLIC_KEY_MAX_LEN
+    ):
+        await _reject_credentials(client_ip)
+
+    row = await arc.authn.consume_mfa_challenge(challenge)
+    if row is None:
+        await _reject_credentials(client_ip)
+
+    user = await arc.relay.get("_users", row["user"], arc.relay.all_columns("_users"))
+    if user is None or user["status"] != "Active":
+        await _reject_credentials(client_ip)
+
+    stored_key = user["signing_public_key"]
+
+    if stored_key is not None and public_key is not None:
+        await arc.relay.save(
+            "_users", {"id": user["id"], "status": "Flagged"}, by=MFA_INCIDENT_ACTOR
+        )
+        await arc.authn.revoke_user_sessions(user["id"], by=MFA_INCIDENT_ACTOR)
+        await _reject_credentials(client_ip)
+
+    verify_against = stored_key if stored_key is not None else public_key
+    if not verify_against or not verify_signing_key_signature(
+        verify_against, challenge, signature
+    ):
+        await _reject_credentials(client_ip)
+
+    if stored_key is None:
+        # First confirmed proof of possession for this key — trust it now,
+        # write-once (the incident branch above is what guards this field
+        # once it's set; nothing else may overwrite it from here on).
+        await arc.relay.save("_users", {"id": user["id"], "signing_public_key": verify_against})
+
+    return await _mint_session(
+        user, row["session_type"], client_ip, headers, mfa_method="signing_key"
     )
 
 
@@ -561,6 +710,7 @@ async def impersonate_consume(ticket: str) -> Any:
             "session_type": "Fixed",
             "expires_at": expires_at,
             "last_seen_at": arc.tz.utcnow(),
+            "mfa_method": "impersonation",
         },
     )
     return _session_response({"ok": True}, token=token, ttl_seconds=ttl)
@@ -633,7 +783,7 @@ async def forgot_password(email: str, client_ip: str | None = None) -> dict:
     # as authn.cli importing pgdb.validation.ValidationError directly.
     from mail import AccountNotFoundError, TemplateNotFoundError
 
-    reset_url = f"{public_url.rstrip('/')}/reset-password?token={raw_token}"
+    reset_url = f"{public_url.rstrip('/')}/{UI_PREFIX}/reset-password?token={raw_token}"
     try:
         await arc.mail.send(
             [email],
@@ -683,7 +833,7 @@ async def reset_password(token: str, new_password: str, client_ip: str | None = 
     if reset is None or reset["used_at"] is not None or reset["expires_at"] <= arc.tz.utcnow():
         arc.relay.throw("invalid or expired reset link", status=400, code="invalid_reset_token")
 
-    user = await arc.relay.get("_users", reset["user"], ["id", "email"])
+    user = await arc.relay.get("_users", reset["user"], ["id", "email", "username"])
     if user is None:
         arc.relay.throw("invalid or expired reset link", status=400, code="invalid_reset_token")
 
@@ -715,6 +865,7 @@ async def reset_password(token: str, new_password: str, client_ip: str | None = 
             "locked_until": None,
         },
     )
+    await arc.authn.clear_login_failures(user)
 
     # Sessions only — access keys deliberately left alone: a leaked
     # password compromises interactive sessions, not a separately-issued
@@ -734,7 +885,7 @@ async def refresh(cookies: dict[str, str] | None = None) -> dict:
     session = await arc.relay.get(
         "_sessions",
         {"token_hash": token_hash},
-        ["id", "revoked_at", "expires_at", "user", "session_type"],
+        ["id", "revoked_at", "expires_at", "user", "session_type", "mfa_method"],
     )
     if session is None or session["revoked_at"] is not None or session["expires_at"] <= arc.tz.utcnow():
         arc.relay.throw("invalid or expired session", status=401, code="invalid_session")
@@ -764,6 +915,10 @@ async def refresh(cookies: dict[str, str] | None = None) -> dict:
             "session_type": session["session_type"],
             "expires_at": expires_at,
             "last_seen_at": arc.tz.utcnow(),
+            # Carried forward, same reasoning as session_type just above —
+            # a refreshed session is still the same login, so it should
+            # still show how that login was actually verified.
+            "mfa_method": session["mfa_method"],
         },
     )
     return _session_response({"ok": True}, token=new_token, ttl_seconds=ttl)

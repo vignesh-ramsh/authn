@@ -34,7 +34,8 @@
       "options": [
         "Active",
         "Inactive",
-        "Locked"
+        "Locked",
+        "Flagged"
       ]
     },
     {
@@ -105,6 +106,19 @@
       "required": true,
       "default": "Paper",
       "audit_ignore": true
+    },
+    {
+      "id": "AA15",
+      "name": "enable_mfa",
+      "type": "BOOLEAN",
+      "required": true,
+      "default": false
+    },
+    {
+      "id": "AA16",
+      "name": "signing_public_key",
+      "type": "STRING",
+      "length": 128
     }
   ]
 }

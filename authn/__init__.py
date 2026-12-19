@@ -31,6 +31,7 @@ after_save hook, which is what keeps it honest.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -46,6 +47,8 @@ from typing import Any, Literal
 import arc
 from arc.expiring import Pruner
 from arc.settings import SettingsError
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .hashing import DEFAULT_JSON as DEFAULT_HASHING_JSON
 from .hashing import HASHING_KEY, PasswordHashing, parse_config
@@ -59,6 +62,13 @@ from .throttle import THROTTLE_KEY, LoginThrottle, ThrottleConfig
 from .throttle import parse_config as parse_throttle_config
 
 CAPABILITY = "authn"
+
+# The route the standalone sign-in SPA is served under (arc.gateway.mount_spa) —
+# the site's one login page (gateway.set_login_redirect), matching the Vite-free
+# build's own hardcoded fetch paths (authn/ui/src/*.ts call "/login" etc. directly,
+# not "/{UI_PREFIX}/login" — those are authn's own API routes, not under this
+# prefix at all; only the page itself is).
+UI_PREFIX = "authn"
 
 _logger = logging.getLogger("authn")
 
@@ -90,6 +100,11 @@ IMPERSONATION_TICKET_TTL_SECONDS_KEY = "authn_impersonation_ticket_ttl_seconds"
 # value the same as "mail isn't configured" — a clean, friendly refusal
 # rather than emailing a broken link.
 PUBLIC_URL_KEY = "authn_public_url"
+# Deliberately short, same reasoning as IMPERSONATION_TICKET_TTL_SECONDS_KEY
+# above: the browser signs this the instant /login hands it back, so it
+# only has to survive one WebCrypto sign + one network round trip, not
+# any amount of time a person might sit on a link.
+MFA_CHALLENGE_TTL_SECONDS_KEY = "authn_mfa_challenge_ttl_seconds"
 # Auto-generated at boot (same _ensure_signing_secret-shaped flow filer's
 # own filer_signing_secret uses — see this module's own
 # _ensure_csrf_secret) — the HMAC key sign_csrf_token()/verify_csrf_token()
@@ -108,6 +123,26 @@ DEFAULT_LOCKOUT_MINUTES = 15
 DEFAULT_MIN_PASSWORD_SCORE = 3  # zxcvbn scores 0 (trivial) - 4 (very strong)
 DEFAULT_RESET_TOKEN_TTL_MINUTES = 15
 DEFAULT_IMPERSONATION_TICKET_TTL_SECONDS = 60
+DEFAULT_MFA_CHALLENGE_TTL_SECONDS = 60
+
+# The acting "identity" recorded as updated_by/created_by (by_of()'s own
+# shape — an email string) when a write is this module's OWN automatic
+# response to something it saw, not a request any human (admin or
+# otherwise) made — there is no identity to attribute it to. Distinct and
+# greppable in the audit trail, never a real email so it can't collide
+# with one.
+MFA_INCIDENT_ACTOR = "system:mfa_key_resubmitted"
+
+#: Wire-format caps for the signing-key MFA endpoints (auth_api.login/
+#: verify_mfa) — turned away before a DB lookup or a crypto verify is
+#: spent on them, same "nothing legitimate is this long" reasoning as
+#: MAX_IDENTIFIER_LENGTH above. A nonce is secrets.token_urlsafe(32) (43
+#: chars); a base64url Ed25519 public key (32 raw bytes) or signature (64
+#: raw bytes) is 43-86 chars unpadded. Each cap leaves generous headroom
+#: without being anywhere near unbounded.
+MFA_NONCE_MAX_LEN = 128
+MFA_PUBLIC_KEY_MAX_LEN = 128
+MFA_SIGNATURE_MAX_LEN = 128
 
 # A real row in _roles, assignable/removable via the CLI's add-role/
 # remove-role like any other role name — the only thing special about it is
@@ -232,6 +267,33 @@ def has_roles_subset(candidate: list[str] | None, allowed: list[str] | None) -> 
     """Shared by hooks/_access_keys.py's validate hook and
     api/auth_api.py's create_access_key() — one subset-check, not two."""
     return set(candidate or []) <= set(allowed or [])
+
+
+def _b64url_decode(value: str) -> bytes:
+    """Tolerates missing '=' padding — every value this module hands out
+    via secrets.token_urlsafe already has none, and that's the same
+    unpadded base64url shape a browser's `ArrayBuffer`-to-text
+    convention for an exported key or signature actually produces."""
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def verify_signing_key_signature(public_key_b64: str, message: str, signature_b64: str) -> bool:
+    """True if `signature_b64` is a valid Ed25519 signature, by the key
+    `public_key_b64` names, over `message`'s own UTF-8 bytes — the
+    browser-held private key signing exactly the server-issued MFA
+    challenge nonce, nothing else.
+
+    Never raises: malformed base64, a key that isn't a genuine 32-byte
+    Ed25519 public key, and a signature that just doesn't verify are all
+    plain False here — auth_api.verify_mfa folds every one of those into
+    the same generic login failure, the same non-enumeration posture
+    PasswordHashing.verify already takes on a missing user."""
+    try:
+        public_key = Ed25519PublicKey.from_public_bytes(_b64url_decode(public_key_b64))
+        public_key.verify(_b64url_decode(signature_b64), message.encode())
+        return True
+    except (InvalidSignature, ValueError):
+        return False
 
 
 class PasswordPolicyError(ValueError):
@@ -383,6 +445,9 @@ class AuthnProvider:
 
     def impersonation_ticket_ttl_seconds(self) -> int:
         return self._kernel.settings.get(IMPERSONATION_TICKET_TTL_SECONDS_KEY)
+
+    def mfa_challenge_ttl_seconds(self) -> int:
+        return self._kernel.settings.get(MFA_CHALLENGE_TTL_SECONDS_KEY)
 
     def public_url(self) -> str | None:
         """This instance's own externally-reachable base URL, used to build
@@ -704,6 +769,81 @@ class AuthnProvider:
         )
         return int(row["failed_login_count"]) if row else 0
 
+    # ------------------------------------------------------------------ #
+    # Sign-in attempts per typed name (_login_failures). The account lock above stays the
+    # account's own (shown and cleared in the console); this second counter exists so the
+    # sign-in page can say "2 of 3 attempts left" without telling anyone which names have
+    # accounts. It is kept for WHATEVER email or username is typed, real or not, by the same
+    # code path, so a made-up name counts down and locks exactly as a real one does. The row is
+    # keyed by a hash of the name (no made-up addresses stored in clear, fixed-size key), and
+    # an email and a username are separate names even when they are the same account's:
+    # sharing one counter would show that they belong together.
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def login_failure_key(*, email: str | None = None, username: str | None = None) -> str:
+        """The counter key for a typed name, normalized the way the login lookup is (strip,
+        lowercase). Email and username are kept apart by a prefix."""
+        kind, value = ("e", email) if email else ("u", username or "")
+        return hashlib.sha256(f"{kind}:{value.strip().lower()}".encode()).hexdigest()
+
+    async def login_failure_lock(self, key: str) -> datetime | None:
+        """When the name's lock ends, if it is locked right now; None otherwise."""
+        row = await arc.relay.sql_one('SELECT locked_until FROM "_login_failures" WHERE name_hash = $1', key)
+        locked_until = row["locked_until"] if row else None
+        return locked_until if locked_until is not None and locked_until > arc.tz.utcnow() else None
+
+    async def record_login_failure(self, key: str) -> dict:
+        """Counts one failed sign-in against a name, locking it once the count reaches the
+        lockout threshold (the same authn_lockout_threshold / authn_lockout_minutes as the
+        account lock). A lock that has run out starts the count again from one. One statement,
+        for the same reason as record_failed_login. Returns what the sign-in page shows:
+        attempts_remaining, max_attempts, retry_after (seconds; 0 when not locked)."""
+        threshold = self.lockout_threshold()
+        now = arc.tz.utcnow()
+        lock_ends = arc.tz.add(seconds=self.lockout_seconds())
+        restart = '"_login_failures".locked_until IS NOT NULL AND "_login_failures".locked_until <= $4'
+        new_count = f'(CASE WHEN {restart} THEN 1 ELSE "_login_failures".failed_count + 1 END)'
+        row = await arc.relay.sql_one(
+            'INSERT INTO "_login_failures" (name_hash, failed_count, locked_until, last_failed_at) '
+            "VALUES ($1, 1, CASE WHEN 1 >= $2 THEN $3::timestamptz END, $4) "
+            "ON CONFLICT (name_hash) DO UPDATE SET "
+            f"failed_count = {new_count}, "
+            f"locked_until = CASE WHEN {new_count} >= $2 THEN $3::timestamptz ELSE NULL END, "
+            "last_failed_at = $4 "
+            "RETURNING failed_count, locked_until",
+            key,
+            threshold,
+            lock_ends,
+            now,
+        )
+        return self._attempts_state(int(row["failed_count"]) if row else threshold, row["locked_until"] if row else lock_ends)
+
+    def lock_state(self, locked_until: datetime) -> dict:
+        """The same shape as record_login_failure's, for a name already locked."""
+        return self._attempts_state(self.lockout_threshold(), locked_until)
+
+    def _attempts_state(self, failed_count: int, locked_until: datetime | None) -> dict:
+        threshold = self.lockout_threshold()
+        retry_after = 0
+        if locked_until is not None:
+            retry_after = max(0, int((locked_until - arc.tz.utcnow()).total_seconds() + 0.999))
+        return {
+            "max_attempts": threshold,
+            "attempts_remaining": 0 if retry_after else max(threshold - failed_count, 0),
+            "retry_after": retry_after,
+            "lockout_seconds": self.lockout_seconds(),
+        }
+
+    async def clear_login_failures(self, user: dict) -> None:
+        """Forgets the failed attempts against both of a user's names (email and username). Called
+        where the account's own lock is cleared on purpose: a successful sign-in, a password
+        reset, an administrator unlocking the account."""
+        keys = [self.login_failure_key(email=user["email"])] if user.get("email") else []
+        if user.get("username"):
+            keys.append(self.login_failure_key(username=user["username"]))
+        if keys:
+            await arc.relay.sql('DELETE FROM "_login_failures" WHERE name_hash = ANY($1::text[]) RETURNING id', keys)
+
     async def consume_one_time_token(self, table: str, token_hash: str) -> dict | None:
         """Marks a single-use token used and returns its row (`id`, `user`), or None if there is
         no such token, it was already used, or it has expired - decided by the same statement that
@@ -720,6 +860,78 @@ class AuthnProvider:
             'RETURNING id, "user"',
             arc.tz.utcnow(),
             token_hash,
+        )
+
+    # ------------------------------------------------------------------ #
+    # Signing-key MFA — one shared table (_mfa_challenges) for both an
+    # ordinary login's second step and first-time/post-rotation
+    # enrollment; which of those a challenge resolves to is read off
+    # _users.signing_public_key at verify time (auth_api.verify_mfa), not
+    # stored on the challenge row itself.
+    # ------------------------------------------------------------------ #
+    async def mfa_required_for(self, user: dict) -> bool:
+        """Effective MFA requirement for `user` (a full `_users` row, the
+        same shape `_authenticate_credentials`/verify_mfa already have on
+        hand): the role's own `enable_mfa` OR the user's own — either one
+        turns it on, by design there is no per-user exemption from a
+        role's mandate."""
+        if user.get("enable_mfa"):
+            return True
+        role_names = user.get("has_roles") or []
+        if not role_names:
+            return False
+        # limit=None: a user with more roles than relay.list()'s default
+        # page (20) must still have every one of them checked - the same
+        # "only a role that is still live can matter" reasoning
+        # invalidate_user_cache's own limit=None already documents.
+        roles = await arc.relay.list(
+            "_roles", filters={"name": {"in": role_names}}, fields=["enable_mfa"], limit=None
+        )
+        return any(r["enable_mfa"] for r in roles)
+
+    async def issue_mfa_challenge(self, user_id: Any, session_type: str) -> str:
+        """Creates the one-shot nonce a signing-key login (or
+        enrollment) must sign, tied to `user_id`, remembering
+        `session_type` so the session verify_mfa() eventually mints
+        matches what /login actually asked for (same reasoning /refresh
+        already carries session_type forward on rotation). Returns the
+        raw nonce - plaintext, not a secret (the browser must read it to
+        sign it); its one-shot consumption below, not its secrecy, is
+        what actually stops replay."""
+        nonce = secrets.token_urlsafe(32)
+        await arc.relay.save(
+            "_mfa_challenges",
+            {
+                "user": user_id,
+                "nonce": nonce,
+                "session_type": session_type,
+                "expires_at": arc.tz.add(seconds=self.mfa_challenge_ttl_seconds()),
+            },
+        )
+        return nonce
+
+    async def consume_mfa_challenge(self, nonce: str) -> dict | None:
+        """Marks an MFA challenge used and returns its row (`id`,
+        `user`, `session_type`), or None if there is no such challenge,
+        it was already used, or it has expired - decided by the same
+        statement that marks it, so of two requests presenting one
+        challenge exactly one gets it through. Consumed exactly once
+        regardless of whether the signature later presented against it
+        verifies: a failed attempt is a login failure, same one-shot-per-
+        attempt posture as a wrong password, and the caller goes back to
+        /login for a fresh challenge rather than retrying this one.
+
+        Not consume_one_time_token(): that helper's SQL names the
+        `token_hash` column literally, and this table's equivalent
+        column is `nonce` (stored plain, never hashed - see
+        issue_mfa_challenge's own docstring for why); it also needs
+        `session_type` back, which the generic helper doesn't return."""
+        return await arc.relay.sql_one(
+            'UPDATE "_mfa_challenges" SET used_at = $1 '
+            "WHERE nonce = $2 AND used_at IS NULL AND expires_at > $1 "
+            'RETURNING id, "user", session_type',
+            arc.tz.utcnow(),
+            nonce,
         )
 
     # ------------------------------------------------------------------ #
@@ -1069,6 +1281,13 @@ def register(kernel: Any) -> None:
         "creates it. After that it is refused.",
     )
     kernel.settings.declare(
+        MFA_CHALLENGE_TTL_SECONDS_KEY,
+        type=int,
+        default=DEFAULT_MFA_CHALLENGE_TTL_SECONDS,
+        doc="How many seconds a signing-key MFA challenge stays valid after /login issues it. The browser must "
+        "sign and submit it within this window; after that the caller must call /login again for a fresh one.",
+    )
+    kernel.settings.declare(
         HASHING_KEY,
         type=str,
         default=DEFAULT_HASHING_JSON,
@@ -1166,3 +1385,22 @@ def register(kernel: Any) -> None:
     # nightly clean-up of finished sessions and one-time tokens (authn/retention.py), through the same facade
     # every plugin uses; relay's own maintenance job is registered the same way
     relay.task(queue="default", cron="10 2 * * *")(purge_finished_auth_rows)
+
+    # The one standalone, dependency-free sign-in page (see this file's own module
+    # docstring for why it lives here and not in admin/ui): a separate bundle, built
+    # by `arc build` the same ui/ convention admin/ui uses, so a fresh checkout that
+    # hasn't built it yet just skips the mount rather than failing boot. gateway is
+    # optional_requires for authn — this entire block is skipped with no UI (API-only
+    # auth, e.g. access keys) when it isn't installed.
+    if kernel.has("gateway"):
+        gateway = kernel.get("gateway")
+        ui_dist = Path(__file__).parent / "ui" / "dist"
+        if ui_dist.is_dir():
+            gateway.mount_spa(ui_dist, prefix=UI_PREFIX)
+            gateway.set_login_redirect(f"/{UI_PREFIX}/")  # trailing slash: inside the page's service-worker scope
+        else:
+            kernel.advise(
+                f"authn: sign-in UI not built — /{UI_PREFIX} will 404 until you run `arc build -p authn` "
+                f"(or `cd plugins/authn/authn/ui && npm install && npm run build` directly). The authn API "
+                f"endpoints (/login, /login/verify-mfa, ...) are unaffected."
+            )

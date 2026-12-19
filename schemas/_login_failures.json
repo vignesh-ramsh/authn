@@ -1,0 +1,10 @@
+{
+  "system": true,
+  "fields": [
+    {"id": "AA00", "name": "id", "type": "UUID", "primary_key": true},
+    {"id": "AA01", "name": "name_hash", "type": "STRING", "length": 64, "required": true, "unique": true},
+    {"id": "AA02", "name": "failed_count", "type": "INT", "required": true, "default": 0},
+    {"id": "AA03", "name": "locked_until", "type": "DATETIME"},
+    {"id": "AA04", "name": "last_failed_at", "type": "DATETIME", "required": true}
+  ]
+}

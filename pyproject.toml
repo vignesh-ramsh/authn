@@ -3,7 +3,7 @@ name = "authn"
 version = "0.1.0"
 description = "Session + API-key authentication provider for ARC"
 requires-python = ">=3.12"
-dependencies = ["argon2-cffi", "zxcvbn", "typer>=0.12", "rich>=13.0"]
+dependencies = ["argon2-cffi", "zxcvbn", "typer>=0.12", "rich>=13.0", "cryptography"]
 
 # register() — the runtime capability (arc.boot() discovers this).
 [project.entry-points."arc.plugins"]

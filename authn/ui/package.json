@@ -1,0 +1,11 @@
+{
+  "name": "authn-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.json && node build.mjs"
+  },
+  "devDependencies": {
+    "typescript": "~6.0.2"
+  }
+}

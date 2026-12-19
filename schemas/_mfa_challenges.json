@@ -1,0 +1,14 @@
+{
+  "system": true,
+  "fields": [
+    {"id": "AA00", "name": "id", "type": "UUID", "primary_key": true},
+    {"id": "AA01", "name": "user", "type": "REFERENCE", "target": "_users", "required": true},
+    {"id": "AA02", "name": "nonce", "type": "STRING", "length": 128, "required": true, "unique": true},
+    {"id": "AA03", "name": "session_type", "type": "SELECT", "required": true, "default": "Fixed", "options": ["Fixed", "Extended"]},
+    {"id": "AA04", "name": "expires_at", "type": "DATETIME", "required": true},
+    {"id": "AA05", "name": "used_at", "type": "DATETIME"},
+    {"id": "AA06", "name": "created_by", "type": "STRING", "length": 255},
+    {"id": "AA07", "name": "updated_by", "type": "STRING", "length": 255}
+  ],
+  "index": [{"key": "idx_mfa_challenges_user", "fields": ["user"]}]
+}
