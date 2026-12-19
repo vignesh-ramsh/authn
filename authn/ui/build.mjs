@@ -65,9 +65,10 @@ let html = readFileSync(join(src, "index.html"), "utf8");
 html = html.replace("/authn/styles.css", `/authn/${cssName}`).replace("/authn/main.js", `/authn/${mainName}`);
 writeFileSync(join(dist, "index.html"), html);
 
-// Installable-app files keep fixed names: the browser looks for them where index.html and the
-// manifest say, and gateway serves fixed names no-cache, so a change still shows up.
-for (const name of ["manifest.webmanifest", "icon-192.png", "icon-512.png"]) copyFileSync(join(src, name), join(dist, name));
+// The installed app's icons keep fixed names: the manifest (served by branding_api.py, named
+// after the console) points at them, and gateway serves fixed names no-cache, so a change still
+// shows up.
+for (const name of ["icon-192.png", "icon-512.png"]) copyFileSync(join(src, name), join(dist, name));
 
 // The service worker: a fixed name too (its address is its identity), with this build's file
 // list and a version that changes whenever the page or any of those files does.

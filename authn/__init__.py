@@ -1219,6 +1219,25 @@ def _ensure_csrf_secret(kernel: Any) -> None:
 
 
 def register(kernel: Any) -> None:
+    from authn import _branding
+
+    kernel.settings.declare(
+        _branding.CONSOLE_NAME_KEY,
+        type=str,
+        default=_branding.DEFAULT_CONSOLE_NAME,
+        doc="The console's name: the title of the sign-in page, the name of the installed app, and the top of the "
+        "admin sidebar — for example your company's name. One line, up to 60 characters. Takes effect the next "
+        "time the page loads.",
+    )
+    kernel.settings.declare(
+        _branding.LOGO_KEY,
+        type=str,
+        default="",
+        doc="The logo shown on the sign-in page and in the admin sidebar, in place of ARC's own. Give a path on this "
+        "site (for example the address of a public file uploaded in Filer, `/files/pub_...`) or a full `https://` "
+        "address; an address on another site must also be allowed by the page's Content-Security-Policy. Empty "
+        "keeps ARC's logo. A square picture, or an SVG, looks best.",
+    )
     kernel.settings.declare(
         SESSION_RETENTION_DAYS_KEY,
         type=int,

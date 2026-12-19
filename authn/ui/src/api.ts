@@ -134,11 +134,11 @@ export interface Branding {
   logoUrl: string | null;
 }
 
-/** The console's name and logo (admin's public get_branding). Optional by design: authn
- *  doesn't require admin, so with admin absent (or this failing) the caller keeps its default. */
+/** The console's name and logo (authn's own public GET /branding, branding_api.py). On a
+ *  failure (offline) the caller keeps what it already shows. */
 export async function branding(): Promise<Branding | null> {
   try {
-    const r = await request<{ company_name?: unknown; logo_url?: unknown }>("/api/v1/admin.get_branding", { method: "GET" });
+    const r = await request<{ company_name?: unknown; logo_url?: unknown }>("/branding", { method: "GET" });
     if (typeof r.company_name !== "string" || !r.company_name) return null;
     return { companyName: r.company_name, logoUrl: typeof r.logo_url === "string" && r.logo_url ? r.logo_url : null };
   } catch {
