@@ -206,10 +206,16 @@ function linkButton(text: string, onClick: () => void): HTMLButtonElement {
 }
 
 function downloadTextFile(filename: string, text: string): void {
-  const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
-  const a = h("a", { href: url, download: filename });
+  const url = URL.createObjectURL(new Blob([text], { type: "application/octet-stream" }));
+  const a = h("a", { href: url, download: filename, className: "hidden" });
+  document.body.append(a);
   a.click();
-  URL.revokeObjectURL(url);
+  a.remove();
+  // octet-stream, not json: iPhone Safari appends ".json" to a JSON download whose
+  // extension it doesn't know, and the file stops being a plain .arcid.
+  // Not revoked straight away: Safari (on iPhone above all) reads the file only after the
+  // click has returned, and a link already revoked by then fails the download.
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 /** Just enough to tell a person's own devices apart in the session picker. */
@@ -466,6 +472,7 @@ async function enrollWithNewKey(start: api.MfaChallenge, backup: BackupTarget | 
         ? async (text: string) => {
             try {
               await backup.write(text);
+              await backup.confirm?.();
             } catch {
               throw new BackupWriteError("Couldn't save the Access key file.", "Nothing was registered. Please try again.");
             }
@@ -488,7 +495,18 @@ async function enrollWithNewKey(start: api.MfaChallenge, backup: BackupTarget | 
   }
 
   try {
-    await steps.run(2, () => api.verifyMfa(challenge.challenge, signed.signature, signed.publicKey));
+    // One retry on "no answer": iPhone Safari holds the page while its download prompt is
+    // up, and a request that was in flight then fails without having reached the server.
+    // The challenge is unspent, so sending it again is safe.
+    await steps.run(2, async () => {
+      try {
+        return await api.verifyMfa(challenge.challenge, signed.signature, signed.publicKey);
+      } catch (err) {
+        if (!(err instanceof api.NetworkError)) throw err;
+        await new Promise((r) => window.setTimeout(r, 800));
+        return api.verifyMfa(challenge.challenge, signed.signature, signed.publicKey);
+      }
+    });
   } catch (err) {
     // Turned down by the server: this key isn't on file, so it mustn't stay saved here.
     // (Not on a network error — the server may have taken it, and then this copy, with
@@ -811,7 +829,7 @@ function importScreen(challenge: api.MfaChallenge, reason: "missing" | "rejected
       // the server has accepted it. Saving first left a wrong or outdated backup stuck here,
       // failing every later sign-in on its own.
       signed = await steps.run(1, async () => {
-        if (!file.name.toLowerCase().endsWith(".arcid")) throw new Error("not an .arcid file");
+        if (!/\.arcid(\.json)?$/i.test(file.name)) throw new Error("not an .arcid file");
         const text = await file.text();
         const result = await sk.signOnceWithBackup(challenge.email, challenge.user_id, challenge.challenge, text);
         if (!result.ok) throw new Error(result.error);
@@ -876,6 +894,9 @@ function importScreen(challenge: api.MfaChallenge, reason: "missing" | "rejected
 /** Where the backup file goes, chosen before the key exists. */
 interface BackupTarget {
   write(text: string): Promise<void>;
+  /** Where a download only starts (the browser asks before saving, and this page can't see
+   *  the answer): resolves once the person says the file is saved. */
+  confirm?(): Promise<void>;
 }
 
 /** Asks where to save the backup. Where the browser has a save dialog this page can wait
@@ -901,7 +922,26 @@ async function chooseBackupTarget(filename: string): Promise<BackupTarget | null
       // Not allowed here (an embedded page, a policy): the plain download below still is.
     }
   }
-  return { write: async (text) => downloadTextFile(filename, text) };
+  return { write: async (text) => downloadTextFile(filename, text), confirm: confirmDownload };
+}
+
+/** Holds the sign-in until the person says the downloaded file is saved. iPhone Safari asks
+ *  "Download?" and drops the file if the page has moved on by the time it's answered, so
+ *  nothing is registered, and the page doesn't go on, before this. The step screen is put
+ *  back as it was. */
+function confirmDownload(): Promise<void> {
+  const previous = root.firstChild;
+  return new Promise((resolve) => {
+    const done = button("primary", "I've saved the file", {
+      onClick: () => {
+        if (previous) root.replaceChildren(previous);
+        resolve();
+      },
+    });
+    root.replaceChildren(
+      frame("Save your Access key", "Your browser may ask whether to download the file. Allow it, then come back here.", [done.el]),
+    );
+  });
 }
 
 /** First sign-in with signing keys: this device is registered either way — with a backup
