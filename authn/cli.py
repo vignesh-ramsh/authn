@@ -18,9 +18,7 @@ validation hooks (authn/hooks/) or leave a stale redix cache entry behind
 from __future__ import annotations
 
 import contextlib
-import getpass
 import secrets
-import socket
 
 import arc
 import typer
@@ -65,13 +63,6 @@ async def _hash_password(password: str) -> str:
     return await arc.authn.hash_password(password)
 
 
-def _cli_principal() -> str:
-    """Who to record as `by=` for a write made from this CLI. There's no
-    authenticated identity at a terminal, so this names the OS user and
-    host instead — "cli:vignesh@build-01" — which is both honest and
-    greppable. Anything is better than the NULL created_by these writes
-    used to leave on _users, the most security-sensitive table here."""
-    return f"cli:{getpass.getuser()}@{socket.gethostname()}"
 
 
 @contextlib.contextmanager
@@ -194,13 +185,6 @@ def create_user(
                 "password_hash": await _hash_password(password),
                 "has_roles": roles,
             },
-            # Attribution, so a user created from a terminal is recorded AS
-            # that rather than as an unattributed system write — every
-            # admin-side path already passes `by=`, and created_by/
-            # updated_by hold the acting principal (project convention).
-            # This is the one write path that had no identity to name, so
-            # it names the shell instead of leaving the column NULL.
-            by=_cli_principal(),
         )
         _warn_if_superuser(roles, email=email_norm)
         if random_password:
@@ -315,10 +299,9 @@ def set_password(email: str = typer.Option(..., "--email")) -> None:
                 "failed_login_count": 0,
                 "locked_until": None,
             },
-            by=_cli_principal(),  # see create_user's own comment
         )
         await arc.authn.clear_login_failures(user)
-        revoked = await arc.authn.revoke_user_sessions(user["id"], by=_cli_principal())
+        revoked = await arc.authn.revoke_user_sessions(user["id"])
         console.print(
             f"[bold green]{user['email']}: password updated, {revoked} active session(s) revoked.[/bold green]"
         )

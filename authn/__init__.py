@@ -125,13 +125,6 @@ DEFAULT_RESET_TOKEN_TTL_MINUTES = 15
 DEFAULT_IMPERSONATION_TICKET_TTL_SECONDS = 60
 DEFAULT_MFA_CHALLENGE_TTL_SECONDS = 60
 
-# The acting "identity" recorded as updated_by/created_by (by_of()'s own
-# shape — an email string) when a write is this module's OWN automatic
-# response to something it saw, not a request any human (admin or
-# otherwise) made — there is no identity to attribute it to. Distinct and
-# greppable in the audit trail, never a real email so it can't collide
-# with one.
-MFA_INCIDENT_ACTOR = "system:mfa_key_resubmitted"
 
 #: Wire-format caps for the signing-key MFA endpoints (auth_api.login/
 #: verify_mfa) — turned away before a DB lookup or a crypto verify is
@@ -698,7 +691,7 @@ class AuthnProvider:
         for k in keys:
             await self.invalidate_access_key_cache(k["key_prefix"])
 
-    async def revoke_user_sessions(self, user_id: Any, *, by: str | None = None) -> int:
+    async def revoke_user_sessions(self, user_id: Any) -> int:
         """Ends EVERY session of `user_id` that has not been revoked yet, in one statement, and
         clears each live one from the session cache. Returns how many live (not yet expired)
         sessions that was.
@@ -708,13 +701,13 @@ class AuthnProvider:
         rows unless told otherwise, and a loop over that page left a user's older sessions signed
         in after the password reset that was supposed to end them. Expired sessions are marked
         revoked too (they are dead anyway); they just are not counted or evicted from the cache.
-        `by` is recorded as `updated_by`, which is what the audit trail shows as the actor."""
+        `updated_by` is arc.relay.actor() — whoever is acting — which the audit trail shows."""
         now = arc.tz.utcnow()
         rows = await arc.relay.sql(
             'UPDATE "_sessions" SET revoked_at = $1, updated_by = $2 '
             'WHERE "user" = $3 AND revoked_at IS NULL RETURNING token_hash, expires_at',
             now,
-            by,
+            arc.relay.actor(),
             user_id,
         )
         live = [row for row in rows if row["expires_at"] > now]
@@ -722,7 +715,7 @@ class AuthnProvider:
             await self.invalidate_session_cache(row["token_hash"])
         return len(live)
 
-    async def revoke_all_sessions(self, *, by: str | None = None) -> int:
+    async def revoke_all_sessions(self) -> int:
         """Ends EVERY session of EVERY user that has not been revoked yet, with one UPDATE, and
         clears each live one from the session cache. Returns how many live (not yet expired) sessions
         that was. The admin "sign everyone out" action; it used to fetch every session and save them
@@ -737,7 +730,7 @@ class AuthnProvider:
                 'UPDATE "_sessions" SET revoked_at = $1, updated_by = $2 '
                 "WHERE revoked_at IS NULL RETURNING token_hash, expires_at",
                 now,
-                by,
+                arc.relay.actor(),
             )
             live = [row["token_hash"] for row in rows if row["expires_at"] > now]
             for start in range(0, len(live), _SESSION_CACHE_CLEAR_CHUNK):

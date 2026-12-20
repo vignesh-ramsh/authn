@@ -23,7 +23,6 @@ from authn import (
     KEY_PREFIX_LEN,
     MAX_IDENTIFIER_LENGTH,
     MAX_LOGIN_PASSWORD_LENGTH,
-    MFA_INCIDENT_ACTOR,
     MFA_NONCE_MAX_LEN,
     MFA_PUBLIC_KEY_MAX_LEN,
     MFA_SIGNATURE_MAX_LEN,
@@ -496,10 +495,8 @@ async def verify_mfa(
     stored_key = user["signing_public_key"]
 
     if stored_key is not None and public_key is not None:
-        await arc.relay.save(
-            "_users", {"id": user["id"], "status": "Flagged"}, by=MFA_INCIDENT_ACTOR
-        )
-        await arc.authn.revoke_user_sessions(user["id"], by=MFA_INCIDENT_ACTOR)
+        await arc.relay.save("_users", {"id": user["id"], "status": "Flagged"})
+        await arc.authn.revoke_user_sessions(user["id"])
         await _reject_credentials(client_ip)
 
     verify_against = stored_key if stored_key is not None else public_key
