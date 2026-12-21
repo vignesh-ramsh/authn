@@ -178,9 +178,18 @@ function sentence(message: string): string {
   return /[.!?]$/.test(s) ? s : `${s}.`;
 }
 
+/** errorMessage() plus the id the server logged the request under, so the error can be found. */
+export function errorMessage(err: unknown): { message: string; hint?: string } {
+  const described = describeError(err);
+  const requestId = err instanceof ApiError ? err.extra.request_id : undefined;
+  if (typeof requestId !== "string") return described;
+  const reference = `Reference: ${requestId}`;
+  return { ...described, hint: described.hint ? `${described.hint} ${reference}` : reference };
+}
+
 /** What to show a person for an error from any call above: a NetworkError, or an ApiError
  *  translated by its code — the server's own wording otherwise, made into a sentence. */
-export function errorMessage(err: unknown): { message: string; hint?: string } {
+function describeError(err: unknown): { message: string; hint?: string } {
   if (err instanceof NetworkError) return { message: err.message };
   if (!(err instanceof ApiError)) return { message: GENERIC };
   switch (err.code) {
@@ -198,7 +207,7 @@ export function errorMessage(err: unknown): { message: string; hint?: string } {
     case "invalid_reset_token":
       return { message: "This reset link is invalid or has expired. Request a new one." };
     case "not_implemented":
-      return { message: "Password reset by email isn't set up on this server. Contact your administrator." };
+      return { message: "Password reset by email isn't available. Contact your administrator." };
   }
   if (err.status === 503) return { message: "The server is busy right now. Please try again in a moment." };
   if (err.status >= 500) return { message: GENERIC };

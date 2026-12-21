@@ -25,14 +25,14 @@ async def check_scopes(ctx):
     # how privileged the creating user is.
     if "*" in scopes or SUPERUSER_ROLE_NAME in scopes:
         arc.relay.throw(
-            "scopes cannot include the Superuser bypass — access keys may never carry it",
+            "Scopes cannot include the Superuser bypass — access keys may never carry it.",
             code="scopes_forbidden",
         )
     user_id = ctx.doc.user
     user = await arc.relay.get("_users", user_id, ["id", "has_roles"])
     if user is None:
-        arc.relay.throw("access key must reference an existing user", code="unknown_user")
+        arc.relay.throw("Access key must reference an existing user.", code="unknown_user")
     if not has_roles_subset(scopes, user.get("has_roles")):
         arc.relay.throw(
-            "scopes must be a subset of the owning user's has_roles", code="invalid_scopes"
+            "Scopes must be a subset of the owning user's has_roles.", code="invalid_scopes"
         )

@@ -40,7 +40,7 @@ from authn.hashing import HashingBusy
 
 def _require_identity(identity):
     if identity is None:
-        arc.relay.throw("authentication required", status=401, code="unauthorized")
+        arc.relay.throw("Authentication required.", status=401, code="unauthorized")
     return identity
 
 
@@ -162,7 +162,7 @@ async def _authenticate_credentials(
     invalid_credentials RelayError either caller would raise anyway on any
     failure — unknown identifier, wrong password, locked, or inactive."""
     if not email and not username:
-        arc.relay.throw("email or username is required", code="identifier_required")
+        arc.relay.throw("Email or username is required.", code="identifier_required")
 
     # Nothing legitimate is this long, so it is turned away before anything is spent on it - no rate-limit key
     # built from it (the identifier is part of one: an unbounded identifier planted a Redis key as big as the
@@ -196,7 +196,7 @@ async def _authenticate_credentials(
     # this - an attacker who fails nearly every time does.
     if await arc.authn.login_throttle.is_blocked(client_ip):
         arc.relay.throw(
-            "too many failed sign-in attempts from this network, try again shortly",
+            "Too many failed sign-in attempts from this network. Try again shortly.",
             status=429,
             code="too_many_failures",
         )
@@ -210,7 +210,7 @@ async def _authenticate_credentials(
     rate_key = f"login:{client_ip or 'unknown'}:{identifier}"
     if not await arc.authn.rate_limit(rate_key, limit=10, window_seconds=60):
         arc.relay.throw(
-            "too many login attempts, try again shortly", status=429, code="rate_limited"
+            "Too many sign-in attempts. Try again shortly.", status=429, code="rate_limited"
         )
 
     # A locked name is turned away before the lookup and before any hashing, real or made up alike:
@@ -313,9 +313,9 @@ async def _reject_credentials(
     await arc.authn.login_throttle.pause()
     if state is not None and state["retry_after"]:
         arc.relay.throw(
-            "too many failed sign-in attempts, try again later", status=429, code="login_locked", extra=state
+            "Too many failed sign-in attempts. Try again later.", status=429, code="login_locked", extra=state
         )
-    arc.relay.throw("invalid credentials", status=401, code="invalid_credentials", extra=state)
+    arc.relay.throw("Invalid credentials.", status=401, code="invalid_credentials", extra=state)
 
 
 def _check_allowed_source(user: dict, client_ip: str | None) -> None:
@@ -332,7 +332,7 @@ def _check_allowed_source(user: dict, client_ip: str | None) -> None:
     locked/inactive message would."""
     if user["allowed_ips"] and not _ip_allowed(client_ip, user["allowed_ips"]):
         arc.relay.throw(
-            "sign-in isn't allowed from this network — contact an administrator if this is unexpected",
+            "Sign-in isn't allowed from this network — contact an administrator if this is unexpected.",
             status=403,
             code="invalid_source",
         )
@@ -374,7 +374,7 @@ async def _mint_session(
             # before. See RelayError.extra's own docstring for why this is
             # a response field, not a second round trip.
             arc.relay.throw(
-                "maximum active sessions reached — log out an existing session first",
+                "Maximum active sessions reached — log out an existing session first.",
                 status=403,
                 code="max_sessions_reached",
                 extra={"sessions": await _active_sessions_summary(user["id"])},
@@ -414,7 +414,7 @@ async def login(
     headers: dict[str, str] | None = None,
 ) -> dict:
     if session_type not in ("Fixed", "Extended"):
-        arc.relay.throw("session_type must be 'Fixed' or 'Extended'", code="bad_session_type")
+        arc.relay.throw("session_type must be 'Fixed' or 'Extended'.", code="bad_session_type")
 
     user = await _authenticate_credentials(email, username, password, client_ip)
     _check_allowed_source(user, client_ip)
@@ -544,7 +544,7 @@ async def terminate_login_session(
         "_sessions", {"id": session_id, "user": user["id"]}, ["id", "revoked_at", "token_hash"]
     )
     if session is None or session["revoked_at"] is not None:
-        arc.relay.throw("session not found", status=404, code="session_not_found")
+        arc.relay.throw("Session not found.", status=404, code="not_found")
 
     await arc.relay.save("_sessions", {"id": session["id"], "revoked_at": arc.tz.utcnow()})
     # Every other revoke path (logout/revoke_session/refresh/
@@ -577,7 +577,7 @@ async def whoami(identity=None) -> dict:
         "_users", identity.user_id, ["email", "username", "full_name", "theme"]
     )
     if user is None:
-        arc.relay.throw("authentication required", status=401, code="unauthorized")
+        arc.relay.throw("Authentication required.", status=401, code="unauthorized")
     return _profile(user)
 
 
@@ -593,7 +593,7 @@ async def set_my_theme(theme: str, identity=None) -> dict:
     identity = _require_identity(identity)
     theme = theme.strip()
     if not theme or len(theme) > 60:
-        arc.relay.throw("theme must be a non-empty name, 60 characters or fewer", code="invalid_theme")
+        arc.relay.throw("Theme must be a non-empty name, 60 characters or fewer.", code="invalid_theme")
     await arc.relay.save("_users", {"id": identity.user_id, "theme": theme})
     return {"ok": True, "theme": theme}
 
@@ -651,7 +651,7 @@ async def impersonate(ticket: str) -> Any:
     write."""
     if not hasattr(arc, "gateway"):
         arc.relay.throw(
-            "this endpoint requires the gateway plugin", status=501, code="not_implemented"
+            "This feature is not available.", status=501, code="not_implemented"
         )
     from gateway.request import Response
 
@@ -667,7 +667,7 @@ async def impersonate_js() -> Any:
     static host with zero behavior change if this app ever grows one."""
     if not hasattr(arc, "gateway"):
         arc.relay.throw(
-            "this endpoint requires the gateway plugin", status=501, code="not_implemented"
+            "This feature is not available.", status=501, code="not_implemented"
         )
     from gateway.request import Response
 
@@ -690,11 +690,11 @@ async def impersonate_consume(ticket: str) -> Any:
         "_impersonation_tickets", arc.hash(ticket)
     )
     if row is None:
-        arc.relay.throw("invalid or expired impersonation link", status=400, code="invalid_ticket")
+        arc.relay.throw("Invalid or expired impersonation link.", status=400, code="invalid_ticket")
 
     user = await arc.relay.get("_users", row["user"], ["id", "status"])
     if user is None or user["status"] != "Active":
-        arc.relay.throw("invalid or expired impersonation link", status=400, code="invalid_ticket")
+        arc.relay.throw("Invalid or expired impersonation link.", status=400, code="invalid_ticket")
 
     token = secrets.token_urlsafe(32)
     ttl = arc.authn.session_ttl_seconds("Fixed")
@@ -713,9 +713,7 @@ async def impersonate_consume(ticket: str) -> Any:
     return _session_response({"ok": True}, token=token, ttl_seconds=ttl)
 
 
-_MAIL_NOT_CONFIGURED = (
-    "password reset via email is not configured on this instance — contact your administrator"
-)
+_MAIL_NOT_CONFIGURED = "This feature is not available."
 
 
 @arc.relay.whitelist(methods=["POST"], roles=["Guest"], path="/forgot-password")
@@ -738,7 +736,7 @@ async def forgot_password(email: str, client_ip: str | None = None) -> dict:
     simplification, not an oversight."""
     # Before the rate-limit key below is built from it: no address is this long (see MAX_IDENTIFIER_LENGTH).
     if len(email) > MAX_IDENTIFIER_LENGTH:
-        arc.relay.throw("email is too long", status=400, code="invalid_email")
+        arc.relay.throw("Email is too long.", status=400, code="invalid_email")
     email = email.strip().lower()
 
     # Keyed the same (client_ip, identifier) shape as login()'s own rate
@@ -747,7 +745,7 @@ async def forgot_password(email: str, client_ip: str | None = None) -> dict:
     # single attacker's budget.
     rate_key = f"forgot-password:{client_ip or 'unknown'}:{email}"
     if not await arc.authn.rate_limit(rate_key, limit=5, window_seconds=300):
-        arc.relay.throw("too many requests, try again shortly", status=429, code="rate_limited")
+        arc.relay.throw("Too many requests. Try again shortly.", status=429, code="rate_limited")
 
     if not hasattr(arc, "mail"):
         arc.relay.throw(_MAIL_NOT_CONFIGURED, status=501, code="not_implemented")
@@ -809,7 +807,7 @@ async def reset_password(token: str, new_password: str, client_ip: str | None = 
     # blunts noisy automated scanning.
     rate_key = f"reset-password:{client_ip or 'unknown'}"
     if not await arc.authn.rate_limit(rate_key, limit=20, window_seconds=300):
-        arc.relay.throw("too many requests, try again shortly", status=429, code="rate_limited")
+        arc.relay.throw("Too many requests. Try again shortly.", status=429, code="rate_limited")
 
     # Before the token lookup and before zxcvbn: this endpoint is open to anyone holding a reset link, and the
     # strength check's cost grows faster than the password's length.
@@ -828,11 +826,11 @@ async def reset_password(token: str, new_password: str, client_ip: str | None = 
         ["id", "used_at", "expires_at", "user"],
     )
     if reset is None or reset["used_at"] is not None or reset["expires_at"] <= arc.tz.utcnow():
-        arc.relay.throw("invalid or expired reset link", status=400, code="invalid_reset_token")
+        arc.relay.throw("Invalid or expired reset link.", status=400, code="invalid_reset_token")
 
     user = await arc.relay.get("_users", reset["user"], ["id", "email", "username"])
     if user is None:
-        arc.relay.throw("invalid or expired reset link", status=400, code="invalid_reset_token")
+        arc.relay.throw("Invalid or expired reset link.", status=400, code="invalid_reset_token")
 
     try:
         # to_thread for the same event-loop reason as login()'s verify —
@@ -851,7 +849,7 @@ async def reset_password(token: str, new_password: str, client_ip: str | None = 
     # The token is spent here, after the slow work and before anything is changed: of two
     # requests presenting the same link only one gets past this line.
     if await arc.authn.consume_one_time_token("_password_resets", token_hash) is None:
-        arc.relay.throw("invalid or expired reset link", status=400, code="invalid_reset_token")
+        arc.relay.throw("Invalid or expired reset link.", status=400, code="invalid_reset_token")
 
     await arc.relay.save(
         "_users",
@@ -877,7 +875,7 @@ async def reset_password(token: str, new_password: str, client_ip: str | None = 
 async def refresh(cookies: dict[str, str] | None = None) -> dict:
     token = (cookies or {}).get("arc_session")
     if not token:
-        arc.relay.throw("invalid or expired session", status=401, code="invalid_session")
+        arc.relay.throw("Invalid or expired session.", status=401, code="invalid_session")
     token_hash = arc.hash(token)
     session = await arc.relay.get(
         "_sessions",
@@ -885,7 +883,7 @@ async def refresh(cookies: dict[str, str] | None = None) -> dict:
         ["id", "revoked_at", "expires_at", "user", "session_type", "mfa_method"],
     )
     if session is None or session["revoked_at"] is not None or session["expires_at"] <= arc.tz.utcnow():
-        arc.relay.throw("invalid or expired session", status=401, code="invalid_session")
+        arc.relay.throw("Invalid or expired session.", status=401, code="invalid_session")
 
     # The user must still be Active to keep the chain alive — without this,
     # a disabled/locked account could rotate a valid session indefinitely
@@ -894,7 +892,7 @@ async def refresh(cookies: dict[str, str] | None = None) -> dict:
     # generic error as an invalid token, deliberately — no state oracle.
     user = await arc.relay.get("_users", session["user"], ["id", "status"])
     if user is None or user["status"] != "Active":
-        arc.relay.throw("invalid or expired session", status=401, code="invalid_session")
+        arc.relay.throw("Invalid or expired session.", status=401, code="invalid_session")
 
     # Rotate rather than extend in place — _sessions stays an honest log of
     # distinct sessions, and a stolen old token stops working immediately.
@@ -932,11 +930,11 @@ async def create_access_key(label: str, scopes: list[str], identity=None) -> dic
     # to carry the bypass regardless of how privileged the creating user is.
     if "*" in scopes or SUPERUSER_ROLE_NAME in scopes:
         arc.relay.throw(
-            "scopes cannot include the Superuser bypass — access keys may never carry it",
+            "Scopes cannot include the Superuser bypass — access keys may never carry it.",
             code="scopes_forbidden",
         )
     if not has_roles_subset(scopes, identity.roles):
-        arc.relay.throw("scopes must be a subset of your own roles", code="invalid_scopes")
+        arc.relay.throw("Scopes must be a subset of your own roles.", code="invalid_scopes")
 
     raw_key = f"ak_{secrets.token_urlsafe(32)}"
     prefix = raw_key[:KEY_PREFIX_LEN]
@@ -958,7 +956,7 @@ async def revoke_access_key(key_id: str, identity=None) -> dict:
     identity = _require_identity(identity)
     row = await arc.relay.get("_access_keys", key_id, ["user", "key_prefix"])
     if row is None or str(row["user"]) != identity.user_id:
-        arc.relay.throw("no such access key", status=404, code="not_found")
+        arc.relay.throw("Access key not found.", status=404, code="not_found")
     await arc.relay.save("_access_keys", {"id": key_id, "revoked_at": arc.tz.utcnow()})
     await arc.authn.invalidate_access_key_cache(row["key_prefix"])
     return {"ok": True}
@@ -990,7 +988,7 @@ async def revoke_session(session_id: str, identity=None) -> dict:
     identity = _require_identity(identity)
     row = await arc.relay.get("_sessions", session_id, ["user", "token_hash"])
     if row is None or str(row["user"]) != identity.user_id:
-        arc.relay.throw("no such session", status=404, code="not_found")
+        arc.relay.throw("Session not found.", status=404, code="not_found")
     await arc.relay.save("_sessions", {"id": session_id, "revoked_at": arc.tz.utcnow()})
     await arc.authn.invalidate_session_cache(row["token_hash"])
     return {"ok": True}

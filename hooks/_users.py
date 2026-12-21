@@ -23,7 +23,7 @@ _RESERVED_USERNAMES = frozenset({"admin", "administrator", "guest"})
 async def check_has_roles(ctx):
     for role_name in ctx.payload.get("has_roles") or []:
         if await arc.relay.get("_roles", {"name": role_name}, ["id"]) is None:
-            arc.relay.throw(f"no role named '{role_name}'", code="unknown_role")
+            arc.relay.throw(f"No role named '{role_name}'.", code="unknown_role")
 
 
 @arc.relay.validate
@@ -43,14 +43,14 @@ async def check_username(ctx):
     username = username.strip()
     if not username:
         arc.relay.throw(
-            "username cannot be blank — omit the field (or send null) to leave it unset",
+            "Username cannot be blank — omit the field (or send null) to leave it unset.",
             code="invalid_username",
         )
     if any(ch.isspace() for ch in username):
-        arc.relay.throw("username cannot contain whitespace", code="invalid_username")
+        arc.relay.throw("Username cannot contain whitespace.", code="invalid_username")
     if username.lower() in _RESERVED_USERNAMES:
         arc.relay.throw(
-            f"'{username}' is a reserved username and cannot be used", code="reserved_username"
+            f"'{username}' is a reserved username and cannot be used.", code="reserved_username"
         )
     ctx.payload["username"] = username.lower()
 
