@@ -185,6 +185,7 @@ def create_user(
                 "password_hash": await _hash_password(password),
                 "has_roles": roles,
             },
+            output=["email"],
         )
         _warn_if_superuser(roles, email=email_norm)
         if random_password:
@@ -364,7 +365,7 @@ def create_role(
         if await arc.relay.get("_roles", {"name": name}, ["id"]) is not None:
             err_console.print(f"role '{name}' already exists.")
             raise typer.Exit(code=1)
-        row = await arc.relay.save("_roles", {"name": name, "description": description})
+        row = await arc.relay.save("_roles", {"name": name, "description": description}, output=["name"])
         console.print(f"[bold green]created role '{row['name']}'.[/bold green]")
 
     with _friendly_errors():
