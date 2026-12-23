@@ -1,6 +1,6 @@
 /* Thin fetch wrapper over authn's own pre-session endpoints (auth_api.py) — no API client
  * library. Every POST here is roles=["Guest"] and carries no session cookie yet, so none of
- * them need the X-CSRF-Token header gateway's csrf_middleware demands of a cookie-carrying
+ * them need the arc-csrf-token header gateway's csrf_middleware demands of a cookie-carrying
  * request (see that middleware's own docstring for why pre-session endpoints are exempt). */
 
 export class ApiError extends Error {

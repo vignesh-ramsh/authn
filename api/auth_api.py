@@ -78,7 +78,7 @@ def _session_response(content: dict, *, token: str, ttl_seconds: int):
     back plain, same as any other whitelisted function's direct-call path.
     Deliberately no raw-token field anywhere in `content` either way —
     programmatic (non-browser) access to a live session was never this
-    plugin's job; that's what API access keys (X-API-Key) are for."""
+    plugin's job; that's what API access keys (arc-api-key) are for."""
     if not hasattr(arc, "gateway"):
         return content
     from gateway.request import Cookie, Response
@@ -616,13 +616,13 @@ _IMPERSONATE_JS = (
     "var ticket=new URLSearchParams(window.location.search).get('ticket');"
     # A stray, leftover arc_session cookie from some earlier/unrelated
     # session (this browser doesn't have to be "fresh") makes
-    # gateway's csrf_middleware demand a matching X-CSRF-Token the
+    # gateway's csrf_middleware demand a matching arc-csrf-token the
     # instant one's present — same double-submit rule client.ts's own
     # headers() helper already follows for every mutating call, echoed
     # here by hand since this page has no bundle to share it from.
     "var m=document.cookie.match(/(?:^|;\\s*)csrf_token=([^;]+)/);"
     "var h={'Content-Type':'application/json'};"
-    "if(m)h['X-CSRF-Token']=decodeURIComponent(m[1]);"
+    "if(m)h['arc-csrf-token']=decodeURIComponent(m[1]);"
     "fetch('/impersonate/consume',{method:'POST',credentials:'same-origin',headers:h,"
     "body:JSON.stringify({ticket:ticket})})"
     ".then(function(res){if(!res.ok)throw new Error('invalid');window.location.replace('/');})"

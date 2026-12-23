@@ -493,7 +493,7 @@ class AuthnProvider:
         return hmac.new(key, session_token.encode(), hashlib.sha256).hexdigest()
 
     def verify_csrf_token(self, session_token: str, candidate: str) -> bool:
-        """True if `candidate` (the X-CSRF-Token header) is exactly what
+        """True if `candidate` (the arc-csrf-token header) is exactly what
         sign_csrf_token(session_token) would produce right now — used by
         gateway.middleware.csrf_middleware instead of comparing the
         header against the csrf_token COOKIE's own value (see
@@ -1033,14 +1033,14 @@ class AuthnProvider:
         }
 
     async def resolve_identity(self, scope: dict) -> Identity | None:
-        # API keys stay on their own header (X-API-Key) — a deliberately
+        # API keys stay on their own header (arc-api-key) — a deliberately
         # different, non-cookie transport for programmatic/non-browser
         # callers, untouched by the session's cookie-vs-header cutover
         # below. Sessions now live ONLY in the arc_session cookie — no
         # Authorization: Bearer fallback for sessions at all, full cutover
         # (a token that never touches page JS/localStorage is the entire
         # point; keeping a header-based escape hatch would defeat it).
-        api_key_header = _get_header(scope, b"x-api-key")
+        api_key_header = _get_header(scope, b"arc-api-key")
         if api_key_header is not None:
             return await self._resolve_api_key(api_key_header, scope)
         session_cookie = _get_cookie(scope, "arc_session")
