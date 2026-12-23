@@ -1,15 +1,39 @@
-"""scopes validation — an access key's scopes must be a subset of its
-owning user's has_roles. Shares the actual subset-check with
-api/auth_api.py's create_access_key() via authn.has_roles_subset, rather
-than duplicating the logic."""
+"""What every write to _access_keys is held to, and the cache clearing that goes with it.
+
+Scopes must be a subset of the owning user's has_roles (the subset check is shared with api/auth_api.py's
+create_access_key() via authn.has_roles_subset). allowed_ips must be a list of IP addresses or CIDR ranges."""
+
+import asyncio
+import ipaddress
 
 import arc
 
 from authn import SUPERUSER_ROLE_NAME, has_roles_subset
 
 
+_COMMIT_CLEAR_ATTEMPTS = 3
+
+
+def _clean_allowed_ips(entries):
+    """`entries` trimmed, with blank ones dropped; None when nothing is left, which means the key has no list of
+    its own. A mistyped entry is refused here: at request time it would just never match."""
+    if entries is None:
+        return None
+    if not isinstance(entries, list) or not all(isinstance(entry, str) for entry in entries):
+        arc.relay.throw("Allowed IPs must be a list of IP addresses or CIDR ranges.", code="invalid_ip")
+    cleaned = [entry.strip() for entry in entries if entry.strip()]
+    for entry in cleaned:
+        try:
+            ipaddress.ip_network(entry, strict=False) if "/" in entry else ipaddress.ip_address(entry)
+        except ValueError:
+            arc.relay.throw(f"'{entry}' is not a valid IP address or CIDR range.", code="invalid_ip")
+    return cleaned or None
+
+
 @arc.relay.validate
-async def check_scopes(ctx):
+async def check_access_key(ctx):
+    if "allowed_ips" in ctx.payload:
+        ctx.payload["allowed_ips"] = _clean_allowed_ips(ctx.payload["allowed_ips"])
     if "scopes" not in ctx.payload:
         return
     scopes = ctx.payload.get("scopes") or []
@@ -36,3 +60,35 @@ async def check_scopes(ctx):
         arc.relay.throw(
             "Scopes must be a subset of the owning user's has_roles.", code="invalid_scopes"
         )
+
+
+def _allowed_ips_changed(old, new) -> bool:
+    return old is not None and new is not None and old.get("allowed_ips") != new.get("allowed_ips")
+
+
+@arc.relay.after_save
+async def invalidate_cache_on_ip_change(ctx):
+    """The cached key carries the list it was checked against, so a changed list has to clear it."""
+    if _allowed_ips_changed(ctx.old, ctx.new):
+        await arc.authn.invalidate_access_key_cache(ctx.new["key_prefix"])
+
+
+@arc.relay.after_commit
+async def invalidate_cache_after_commit(ctx):
+    """Clears it again once the change is durable: a request that landed between the clear above and the commit
+    re-cached the old list. See hooks/_users.py's function of the same name."""
+    if not _allowed_ips_changed(ctx.old, ctx.new):
+        return
+    for attempt in range(1, _COMMIT_CLEAR_ATTEMPTS + 1):
+        try:
+            await arc.authn.invalidate_access_key_cache(ctx.new["key_prefix"])
+            return
+        except Exception as exc:  # noqa: BLE001 - after_commit cannot fail the write; retry, then report
+            if attempt == _COMMIT_CLEAR_ATTEMPTS:
+                arc.relay.log(
+                    f"authn: could not clear the cache for access key {ctx.new['key_prefix']} after commit "
+                    f"({type(exc).__name__}: {exc}); its old IP list may be honored until its TTL",
+                    level="error",
+                )
+                return
+            await asyncio.sleep(0.2 * attempt)

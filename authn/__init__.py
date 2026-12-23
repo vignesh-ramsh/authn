@@ -1143,7 +1143,7 @@ class AuthnProvider:
         access_key = await arc.relay.get(
             "_access_keys",
             {"key_prefix": prefix},
-            ["id", "revoked_at", "expires_at", "key_hash", "user", "scopes"],
+            ["id", "revoked_at", "expires_at", "key_hash", "user", "scopes", "allowed_ips"],
         )
         if access_key is None or access_key["revoked_at"] is not None:
             return None
@@ -1163,6 +1163,9 @@ class AuthnProvider:
         # an old key's stored scopes.
         roles = [r for r in (access_key.get("scopes") or []) if r in (user.get("has_roles") or [])]
         access_key_id = str(access_key["id"])
+        # A key with its own list is held to that list alone: it may name addresses the owner's list does not (a
+        # server's address, for an owner who only signs in from the office). A key without one keeps the owner's.
+        allowed_ips = access_key.get("allowed_ips") or user.get("allowed_ips")
 
         await self._cache_set_access_key(
             prefix,
@@ -1172,14 +1175,14 @@ class AuthnProvider:
             email=user["email"],
             roles=roles,
             status=user["status"],
-            allowed_ips=user.get("allowed_ips"),
+            allowed_ips=allowed_ips,
             expires_at=access_key["expires_at"],
         )
 
         if await self._should_touch_last_used(access_key_id):
             self._spawn(self._touch_last_used(access_key_id))
 
-        if user["status"] != "Active" or not self._authorize(user.get("allowed_ips"), scope):
+        if user["status"] != "Active" or not self._authorize(allowed_ips, scope):
             return None
         return Identity(
             user_id=str(user["id"]), email=user["email"], roles=roles, auth_method="api_key"

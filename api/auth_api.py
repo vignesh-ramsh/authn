@@ -920,8 +920,18 @@ async def refresh(cookies: dict[str, str] | None = None) -> dict:
 
 
 @arc.relay.whitelist(methods=["POST"], roles=["*"], path="/access-keys")
-async def create_access_key(label: str, scopes: list[str], identity=None) -> dict:
+async def create_access_key(
+    label: str, scopes: list[str], allowed_ips: list[str] | None = None, identity=None
+) -> dict:
     identity = _require_identity(identity)
+    # A signed-in person only. A key that could make keys could make one without its own IP list or expiry, and
+    # whoever held it would be out from under both.
+    if identity.auth_method != "session":
+        arc.relay.throw(
+            "Sign in to create an access key. An access key cannot create one.",
+            status=403,
+            code="session_required",
+        )
     # Unconditional, checked BEFORE the subset check below — a Superuser's
     # own identity.roles legitimately contains "*" (injected by
     # resolve_identity's session path), which would otherwise make
@@ -946,6 +956,8 @@ async def create_access_key(label: str, scopes: list[str], identity=None) -> dic
             "key_hash": arc.hash(raw_key),
             "label": label,
             "scopes": scopes,
+            # Checked and tidied by hooks/_access_keys.py, like every write to this table.
+            "allowed_ips": allowed_ips,
         },
     )
     return {"key": raw_key, "key_prefix": prefix, "id": str(row["id"])}
