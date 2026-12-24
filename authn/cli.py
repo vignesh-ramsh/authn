@@ -380,9 +380,9 @@ def delete_role(
     Each user's has_roles update goes through arc.relay.save(), which
     fires the existing after_save hook (authn/hooks/_users.py) — so every
     affected user's session/access-key cache is invalidated automatically,
-    the same path a normal role change already uses. Not fully atomic
-    (each user update is its own transaction) but idempotent/safely
-    re-runnable if interrupted partway through."""
+    the same path a normal role change already uses. All or nothing, like
+    every `arc` command (arc.runtime.run_async): interrupted partway
+    through, no user has lost the role."""
 
     async def _do() -> None:
         role = await arc.relay.get("_roles", {"name": name}, ["id"])

@@ -81,6 +81,7 @@ _logger = logging.getLogger("authn")
 _FALLBACK_DICT_PRUNE_THRESHOLD = 4096
 
 #: how many session cache entries revoke_all_sessions() clears at once
+_COMMIT_CLEAR_ATTEMPTS = 3
 _SESSION_CACHE_CLEAR_CHUNK = 200
 
 SESSION_TTL_HOURS_KEY = "authn_session_ttl_hours"
@@ -595,8 +596,34 @@ class AuthnProvider:
             _logger.warning("session cache write failed (%s) — continuing uncached", exc)
 
     async def invalidate_session_cache(self, token_hash: str) -> None:
-        if self._redix is not None:
-            await self._redix.delete(f"session:{token_hash}")
+        await self._clear_cached(f"session:{token_hash}")
+
+    async def _clear_cached(self, key: str) -> None:
+        """Clears a cached credential now, and again once the transaction this is called in has committed.
+
+        Now, because a Redis failure must stop the change (a revoked session that stays honoured is worse
+        than an error). Again, because until the commit another request still reads the old row and would
+        cache it for the rest of its TTL (the same two steps as hooks/_users.py's)."""
+        if self._redix is None:
+            return
+        await self._redix.delete(key)
+        await arc.relay.on_commit(lambda: self._clear_after_commit(key))
+
+    async def _clear_after_commit(self, key: str) -> None:
+        for attempt in range(1, _COMMIT_CLEAR_ATTEMPTS + 1):
+            try:
+                await self._redix.delete(key)
+                return
+            except Exception as exc:  # noqa: BLE001 - the change is saved; retry, then report
+                if attempt == _COMMIT_CLEAR_ATTEMPTS:
+                    # not the key itself: it holds the hash a session is found by
+                    _logger.error(
+                        "could not clear a %s cache entry after the commit (%s); it may be honored until its TTL",
+                        key.split(":")[0],
+                        exc,
+                    )
+                    return
+                await asyncio.sleep(0.2 * attempt)
 
     # ------------------------------------------------------------------ #
     # Access-key cache — same shape/purpose as the session cache above,
@@ -655,8 +682,7 @@ class AuthnProvider:
             _logger.warning("access-key cache write failed (%s) — continuing uncached", exc)
 
     async def invalidate_access_key_cache(self, prefix: str) -> None:
-        if self._redix is not None:
-            await self._redix.delete(f"access_key:{prefix}")
+        await self._clear_cached(f"access_key:{prefix}")
 
     # ------------------------------------------------------------------ #
     # Per-user cache invalidation — called from hooks/_users.py's
@@ -691,7 +717,7 @@ class AuthnProvider:
         for k in keys:
             await self.invalidate_access_key_cache(k["key_prefix"])
 
-    async def revoke_user_sessions(self, user_id: Any) -> int:
+    async def revoke_user_sessions(self, user_id: Any, *, new_transaction: bool = False) -> int:
         """Ends EVERY session of `user_id` that has not been revoked yet, in one statement, and
         clears each live one from the session cache. Returns how many live (not yet expired)
         sessions that was.
@@ -701,7 +727,9 @@ class AuthnProvider:
         rows unless told otherwise, and a loop over that page left a user's older sessions signed
         in after the password reset that was supposed to end them. Expired sessions are marked
         revoked too (they are dead anyway); they just are not counted or evicted from the cache.
-        `updated_by` is arc.relay.actor() — whoever is acting — which the audit trail shows."""
+        `updated_by` is arc.relay.actor() — whoever is acting — which the audit trail shows.
+
+        `new_transaction=True` ends them at once, even if the API call then answers with an error."""
         now = arc.tz.utcnow()
         rows = await arc.relay.sql(
             'UPDATE "_sessions" SET revoked_at = $1, updated_by = $2 '
@@ -709,6 +737,7 @@ class AuthnProvider:
             now,
             arc.relay.actor(),
             user_id,
+            new_transaction=new_transaction,
         )
         live = [row for row in rows if row["expires_at"] > now]
         for row in live:
@@ -749,7 +778,10 @@ class AuthnProvider:
 
         The increment happens inside the database. It used to be "read the count, add one, save
         it", so a burst of parallel guesses all read the same number and counted as one failure:
-        N simultaneous requests bought N guesses for the price of one strike."""
+        N simultaneous requests bought N guesses for the price of one strike.
+
+        Saved on its own (new_transaction): the sign-in it counts is about to be answered with an error,
+        which undoes everything else the API call wrote."""
         row = await arc.relay.sql_one(
             'UPDATE "_users" SET '
             "failed_login_count = COALESCE(failed_login_count, 0) + 1, "
@@ -759,6 +791,7 @@ class AuthnProvider:
             user_id,
             self.lockout_threshold(),
             arc.tz.add(seconds=self.lockout_seconds()),
+            new_transaction=True,
         )
         return int(row["failed_login_count"]) if row else 0
 
@@ -789,7 +822,7 @@ class AuthnProvider:
         """Counts one failed sign-in against a name, locking it once the count reaches the
         lockout threshold (the same authn_lockout_threshold / authn_lockout_minutes as the
         account lock). A lock that has run out starts the count again from one. One statement,
-        for the same reason as record_failed_login. Returns what the sign-in page shows:
+        saved on its own, both for the same reasons as record_failed_login. Returns what the sign-in page shows:
         attempts_remaining, max_attempts, retry_after (seconds; 0 when not locked)."""
         threshold = self.lockout_threshold()
         now = arc.tz.utcnow()
@@ -808,6 +841,7 @@ class AuthnProvider:
             threshold,
             lock_ends,
             now,
+            new_transaction=True,
         )
         return self._attempts_state(int(row["failed_count"]) if row else threshold, row["locked_until"] if row else lock_ends)
 
@@ -827,7 +861,7 @@ class AuthnProvider:
             "lockout_seconds": self.lockout_seconds(),
         }
 
-    async def clear_login_failures(self, user: dict) -> None:
+    async def clear_login_failures(self, user: dict, *, new_transaction: bool = False) -> None:
         """Forgets the failed attempts against both of a user's names (email and username). Called
         where the account's own lock is cleared on purpose: a successful sign-in, a password
         reset, an administrator unlocking the account."""
@@ -835,7 +869,11 @@ class AuthnProvider:
         if user.get("username"):
             keys.append(self.login_failure_key(username=user["username"]))
         if keys:
-            await arc.relay.sql('DELETE FROM "_login_failures" WHERE name_hash = ANY($1::text[]) RETURNING id', keys)
+            await arc.relay.sql(
+                'DELETE FROM "_login_failures" WHERE name_hash = ANY($1::text[]) RETURNING id',
+                keys,
+                new_transaction=new_transaction,
+            )
 
     async def consume_one_time_token(self, table: str, token_hash: str) -> dict | None:
         """Marks a single-use token used and returns its row (`id`, `user`), or None if there is
@@ -844,7 +882,9 @@ class AuthnProvider:
 
         `table` is `_password_resets` or `_impersonation_tickets`. The old shape was "read the
         row, check `used_at`, do the work, save `used_at`": two requests in the gap both passed the
-        check, so a reset link or a browse-as link could be used twice."""
+        check, so a reset link or a browse-as link could be used twice.
+
+        Spent for good (new_transaction), even if the rest of the API call fails."""
         if table not in _ONE_TIME_TOKEN_TABLES:
             raise ValueError(f"{table!r} is not a single-use token table")
         return await arc.relay.sql_one(
@@ -853,6 +893,7 @@ class AuthnProvider:
             'RETURNING id, "user"',
             arc.tz.utcnow(),
             token_hash,
+            new_transaction=True,
         )
 
     # ------------------------------------------------------------------ #
@@ -925,6 +966,7 @@ class AuthnProvider:
             'RETURNING id, "user", session_type',
             arc.tz.utcnow(),
             nonce,
+            new_transaction=True,  # used up even though a wrong signature is answered with an error
         )
 
     # ------------------------------------------------------------------ #

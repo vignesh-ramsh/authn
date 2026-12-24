@@ -160,7 +160,11 @@ async def _authenticate_credentials(
     forgets to). Returns the verified user row (every column,
     arc.relay.all_columns) on success; raises the same generic
     invalid_credentials RelayError either caller would raise anyway on any
-    failure — unknown identifier, wrong password, locked, or inactive."""
+    failure — unknown identifier, wrong password, locked, or inactive.
+
+    What it writes (attempt counters, the last sign-in) is saved on its own
+    (new_transaction): it stands whatever the rest of the API call does, and
+    a refused sign-in is answered with an error, which undoes the rest."""
     if not email and not username:
         arc.relay.throw("Email or username is required.", code="identifier_required")
 
@@ -247,7 +251,9 @@ async def _authenticate_credentials(
     # repeated lockouts instead of resetting to a fresh N-attempt budget.
     if user["locked_until"] is not None and user["locked_until"] <= arc.tz.utcnow():
         await arc.relay.save(
-            "_users", {"id": user["id"], "failed_login_count": 0, "locked_until": None}
+            "_users",
+            {"id": user["id"], "failed_login_count": 0, "locked_until": None},
+            new_transaction=True,
         )
         user = {**user, "failed_login_count": 0, "locked_until": None}
 
@@ -287,8 +293,8 @@ async def _authenticate_credentials(
             update["password_hash"] = await arc.authn.hash_password(password)
         except HashingBusy:
             pass
-    await arc.relay.save("_users", update)
-    await arc.authn.clear_login_failures(user)
+    await arc.relay.save("_users", update, new_transaction=True)
+    await arc.authn.clear_login_failures(user, new_transaction=True)
     return user
 
 
@@ -495,8 +501,9 @@ async def verify_mfa(
     stored_key = user["signing_public_key"]
 
     if stored_key is not None and public_key is not None:
-        await arc.relay.save("_users", {"id": user["id"], "status": "Flagged"})
-        await arc.authn.revoke_user_sessions(user["id"])
+        # Saved on their own: the refusal below is an error, which undoes everything else.
+        await arc.relay.save("_users", {"id": user["id"], "status": "Flagged"}, new_transaction=True)
+        await arc.authn.revoke_user_sessions(user["id"], new_transaction=True)
         await _reject_credentials(client_ip)
 
     verify_against = stored_key if stored_key is not None else public_key
