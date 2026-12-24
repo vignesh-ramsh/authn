@@ -2,9 +2,17 @@
 
 from pathlib import Path
 
+import pytest
+
 from arc.testing import live_project
 
 
-def test_sign_in(tmp_path):
-    with live_project(tmp_path, Path(__file__).parents[2]) as project:
-        project.run(Path(__file__).parent / "live" / "sign_in.py")
+@pytest.fixture(scope="module")
+def project(tmp_path_factory):
+    with live_project(tmp_path_factory.mktemp("live"), Path(__file__).parents[2]) as project:
+        yield project
+
+
+@pytest.mark.parametrize("script", ["clean_up", "sign_in"])
+def test_live(project, script):
+    project.run(Path(__file__).parent / "live" / f"{script}.py")

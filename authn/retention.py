@@ -37,12 +37,15 @@ _PURGES: dict[str, tuple[str, str]] = {
 
 
 async def _delete_in_batches(table: str, finished: str, cutoff) -> int:
+    """Each batch is committed by itself (new_transaction): a job is one transaction otherwise, and would hold every
+    lock to the end and lose all of its work to one failure."""
     deleted = 0
     while True:
         rows = await arc.relay.sql(
             f'DELETE FROM "{table}" WHERE id IN (SELECT id FROM "{table}" WHERE {finished} LIMIT $2) RETURNING id',
             cutoff,
             BATCH_SIZE,
+            new_transaction=True,
         )
         deleted += len(rows)
         if len(rows) < BATCH_SIZE:
