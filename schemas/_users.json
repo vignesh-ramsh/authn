@@ -78,6 +78,7 @@
       "name": "username",
       "type": "STRING",
       "length": 32,
+      "required": true,
       "unique": true
     },
     {

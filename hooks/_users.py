@@ -1,9 +1,12 @@
 """has_roles validation — every role name a user is granted must exist in
 _roles. Same pattern as example_hr/hooks/Employee.py's check_salary.
 
+And the rules of `username`, the name ARC records for everything a person does (created_by, the audit trail, who
+owns a file or a saved view): every new user has one, and it never changes once set.
+
 Also: cache invalidation for authn's session/access-key caches (see
 authn/__init__.py's module docstring) — those caches hold a snapshot of
-has_roles/status/allowed_ips, so a change to any of those on a user has to
+username/has_roles/status/allowed_ips, so a change to any of those on a user has to
 invalidate every cache entry for that user, or a revoked role (etc.) stays
 silently honored until the cache entry's TTL expires."""
 
@@ -11,12 +14,7 @@ import asyncio
 
 import arc
 
-# Case-insensitive — checked against the lowercased, stripped value below,
-# so "Admin"/"ADMIN"/" admin " are all caught too. These are the identities
-# a self-hosted deployment's own bootstrap/ops tooling and conventions
-# already assume are special; letting a user claim one as their login
-# username would be confusing at best.
-_RESERVED_USERNAMES = frozenset({"admin", "administrator", "guest"})
+from authn import RESERVED_USERNAMES
 
 
 @arc.relay.validate
@@ -28,46 +26,47 @@ async def check_has_roles(ctx):
 
 @arc.relay.validate
 async def check_username(ctx):
-    """Normalizes and validates `username` whenever it's part of this
-    write. Lowercased the same way `email` already is (auth_api.login) —
-    both are login identifiers, and case-insensitive-by-convention avoids
-    "JohnDoe" and "johndoe" silently being different rows. Unique at the DB
-    level (schemas/_users.json) tolerates any number of NULLs, so a user
-    with no username set is unaffected — this only runs when a write
-    actually touches the field."""
-    if "username" not in ctx.payload:
+    """A new user needs a username, and a username never changes: records name people by it, so a changed one would
+    leave them naming nobody, or whoever takes the name next. Someone without one (an account from before it was
+    required) may still be given one.
+
+    Lowercased the same way `email` is (auth_api.login), so "JohnDoe" and "johndoe" are one name. No `@` and no `:`,
+    so it can never read as somebody's email address or as `cron:<task>` / `cli:<user>`, which are recorded in the
+    same columns."""
+    if "username" not in ctx.payload and not ctx.doc._is_new:
         return
-    username = ctx.payload["username"]
-    if username is None:
-        return  # explicit clear — fine
-    username = username.strip()
+    username = (ctx.payload.get("username") or "").strip().lower()
+    current = None if ctx.old is None else ctx.old.get("username")
+    if current is not None:
+        if username != current:
+            arc.relay.throw("A username can't be changed.", code="username_fixed")
+        ctx.payload["username"] = current
+        return
     if not username:
-        arc.relay.throw(
-            "Username cannot be blank — omit the field (or send null) to leave it unset.",
-            code="invalid_username",
-        )
+        if not ctx.doc._is_new and ctx.payload["username"] is None:
+            return  # a form that sends every field back, for an account that has none yet
+        arc.relay.throw("Username is required.", code="username_required")
     if any(ch.isspace() for ch in username):
         arc.relay.throw("Username cannot contain whitespace.", code="invalid_username")
-    if username.lower() in _RESERVED_USERNAMES:
+    if "@" in username or ":" in username:
+        arc.relay.throw("Username cannot contain '@' or ':'.", code="invalid_username")
+    if username in RESERVED_USERNAMES:
         arc.relay.throw(
             f"'{username}' is a reserved username and cannot be used.", code="reserved_username"
         )
-    ctx.payload["username"] = username.lower()
+    ctx.payload["username"] = username
 
 
 @arc.relay.after_save
 async def invalidate_cache_on_change(ctx):
     if ctx.doc.old is None:
         return  # brand new user — no session/access-key cache entries could exist yet
-    changed = any(
-        ctx.doc.old.get(field) != ctx.doc.get(field)
-        for field in ("has_roles", "status", "allowed_ips")
-    )
+    changed = any(ctx.doc.old.get(field) != ctx.doc.get(field) for field in _CACHED_FIELDS)
     if changed:
         await arc.authn.invalidate_user_cache(ctx.new["id"])
 
 
-_CACHED_FIELDS = ("has_roles", "status", "allowed_ips")
+_CACHED_FIELDS = ("username", "has_roles", "status", "allowed_ips")
 _COMMIT_CLEAR_ATTEMPTS = 3
 
 

@@ -36,9 +36,15 @@ from pgdb.validation import ValidationError
 
 from authn import (
     PasswordPolicyError,
+    RESERVED_USERNAMES,
     SUPERUSER_ROLE_NAME,
+    usernames,
     validate_password_strength,
 )
+
+#: How a command names the person it is about: one of the two (_one_person).
+USERNAME = typer.Option(None, "--username", help="The user's username.")
+EMAIL = typer.Option(None, "--email", help="The user's email, instead of --username.")
 
 app = typer.Typer(help="Commands for the authn provider.")
 console = Console()
@@ -88,17 +94,28 @@ def _parse_csv(raw: str) -> list[str]:
     return seen
 
 
-async def _get_user_or_exit(email: str) -> dict:
+def _one_person(username: str | None, email: str | None) -> None:
+    if bool(username) == bool(email):
+        err_console.print("specify exactly one of --username or --email.")
+        raise typer.Exit(code=1)
+
+
+def _shown(user: dict) -> str:
+    return user.get("username") or user["email"]
+
+
+async def _get_user_or_exit(username: str | None, email: str | None) -> dict:
     # CLI-internal, operator-run tool, not an HTTP response boundary — the
     # different commands sharing this helper each read different fields
     # (id/email/status/has_roles), so the safe, correct choice is the
     # whole row rather than trying to guess a subset that covers every
     # caller.
+    field, value = ("username", username) if username else ("email", email)
     user = await arc.relay.get(
-        "_users", {"email": email.strip().lower()}, arc.relay.all_columns("_users")
+        "_users", {field: value.strip().lower()}, arc.relay.all_columns("_users")
     )
     if user is None:
-        err_console.print(f"no user with email '{email}'.")
+        err_console.print(f"no user with {field} '{value}'.")
         raise typer.Exit(code=1)
     return user
 
@@ -117,10 +134,10 @@ async def _known_roles(names: list[str]) -> list[str]:
     return known
 
 
-def _warn_if_superuser(granted: list[str], *, email: str) -> None:
+def _warn_if_superuser(granted: list[str], *, name: str) -> None:
     if SUPERUSER_ROLE_NAME in granted:
         console.print(
-            f"[bold red]WARNING:[/bold red] granting '{SUPERUSER_ROLE_NAME}' to {email} — "
+            f"[bold red]WARNING:[/bold red] granting '{SUPERUSER_ROLE_NAME}' to {name} — "
             f"this bypasses every role check in the system."
         )
 
@@ -136,6 +153,9 @@ def _confirm_or_abort(yes: bool, prompt: str = "Proceed?") -> None:
 # ------------------------------------------------------------------------ #
 @app.command(name="create-user")
 def create_user(
+    username: str = typer.Option(
+        ..., "--username", help="The name everything they do is recorded under. It can't be changed later."
+    ),
     email: str = typer.Option(..., "--email"),
     role: str = typer.Option("", "--role", help="Comma-separated role names."),
     random_password: bool = typer.Option(
@@ -149,6 +169,7 @@ def create_user(
 ) -> None:
     """Create a user. Prompts for a password (hidden input) unless
     --random-password is given."""
+    username_norm = username.strip().lower()
     email_norm = email.strip().lower()
 
     if random_password:
@@ -159,6 +180,9 @@ def create_user(
     async def _do() -> None:
         if await arc.relay.get("_users", {"email": email_norm}, ["id"]) is not None:
             err_console.print(f"a user with email '{email_norm}' already exists.")
+            raise typer.Exit(code=1)
+        if await arc.relay.get("_users", {"username": username_norm}, ["id"]) is not None:
+            err_console.print(f"a user with username '{username_norm}' already exists.")
             raise typer.Exit(code=1)
 
         roles = await _known_roles(_parse_csv(role))
@@ -175,23 +199,24 @@ def create_user(
                 roles.append(SUPERUSER_ROLE_NAME)
 
         validate_password_strength(
-            password, min_score=arc.authn.min_password_score(), user_inputs=[email_norm]
+            password, min_score=arc.authn.min_password_score(), user_inputs=[username_norm, email_norm]
         )
 
         user = await arc.relay.save(
             "_users",
             {
+                "username": username_norm,
                 "email": email_norm,
                 "password_hash": await _hash_password(password),
                 "has_roles": roles,
             },
-            output=["email"],
+            output=["username"],
         )
-        _warn_if_superuser(roles, email=email_norm)
+        _warn_if_superuser(roles, name=username_norm)
         if random_password:
             console.print(f"[bold]generated password (shown once):[/bold] {password}")
         console.print(
-            f"[bold green]created user {user['email']}[/bold green] (id={user['id']}, roles={roles or []})"
+            f"[bold green]created user {user['username']}[/bold green] (id={user['id']}, roles={roles or []})"
         )
 
     with _friendly_errors():
@@ -200,20 +225,22 @@ def create_user(
 
 @app.command(name="set-status")
 def set_status(
-    email: str = typer.Option(..., "--email"),
+    username: str = USERNAME,
+    email: str = EMAIL,
     status: str = typer.Argument(..., help="Active, Inactive, or Locked."),
 ) -> None:
     """Set a user's account status. Setting Active also clears any
     brute-force lockout (failed_login_count/locked_until) — those are a
     separate mechanism from status, and a status change alone wouldn't
     otherwise unlock an account still under an active lockout timer."""
+    _one_person(username, email)
     normalized = status.strip().capitalize()
     if normalized not in ("Active", "Inactive", "Locked"):
         err_console.print(f"status must be one of Active/Inactive/Locked, got '{status}'.")
         raise typer.Exit(code=1)
 
     async def _do() -> None:
-        user = await _get_user_or_exit(email)
+        user = await _get_user_or_exit(username, email)
         payload = {"id": user["id"], "status": normalized}
         if normalized == "Active":
             payload["failed_login_count"] = 0
@@ -221,7 +248,7 @@ def set_status(
         await arc.relay.save("_users", payload)
         if normalized == "Active":
             await arc.authn.clear_login_failures(user)
-        console.print(f"[bold green]{user['email']}: status set to {normalized}.[/bold green]")
+        console.print(f"[bold green]{_shown(user)}: status set to {normalized}.[/bold green]")
 
     with _friendly_errors():
         _run(_do())
@@ -229,14 +256,16 @@ def set_status(
 
 @app.command(name="add-role")
 def add_role(
-    email: str = typer.Option(..., "--email"),
+    username: str = USERNAME,
+    email: str = EMAIL,
     role: str = typer.Option(..., "--role", help="Comma-separated role names."),
 ) -> None:
     """Add role(s) to a user — additive only, existing roles are kept.
     Idempotent: a role the user already has is silently skipped."""
+    _one_person(username, email)
 
     async def _do() -> None:
-        user = await _get_user_or_exit(email)
+        user = await _get_user_or_exit(username, email)
         requested = await _known_roles(_parse_csv(role))
         current = list(user.get("has_roles") or [])
         added = [r for r in requested if r not in current]
@@ -246,8 +275,8 @@ def add_role(
             )
             return
         await arc.relay.save("_users", {"id": user["id"], "has_roles": [*current, *added]})
-        _warn_if_superuser(added, email=user["email"])
-        console.print(f"[bold green]{user['email']}: added {added}.[/bold green]")
+        _warn_if_superuser(added, name=_shown(user))
+        console.print(f"[bold green]{_shown(user)}: added {added}.[/bold green]")
 
     with _friendly_errors():
         _run(_do())
@@ -255,15 +284,17 @@ def add_role(
 
 @app.command(name="remove-role")
 def remove_role(
-    email: str = typer.Option(..., "--email"),
+    username: str = USERNAME,
+    email: str = EMAIL,
     role: str = typer.Option(..., "--role", help="Comma-separated role names."),
 ) -> None:
     """Remove role(s) from a user, without needing to know/re-type their
     full current role list. Idempotent: a role the user doesn't have is
     silently skipped."""
+    _one_person(username, email)
 
     async def _do() -> None:
-        user = await _get_user_or_exit(email)
+        user = await _get_user_or_exit(username, email)
         requested = set(_parse_csv(role))
         current = list(user.get("has_roles") or [])
         removed = [r for r in current if r in requested]
@@ -272,24 +303,25 @@ def remove_role(
             return
         remaining = [r for r in current if r not in requested]
         await arc.relay.save("_users", {"id": user["id"], "has_roles": remaining})
-        console.print(f"[bold green]{user['email']}: removed {removed}.[/bold green]")
+        console.print(f"[bold green]{_shown(user)}: removed {removed}.[/bold green]")
 
     with _friendly_errors():
         _run(_do())
 
 
 @app.command(name="set-password")
-def set_password(email: str = typer.Option(..., "--email")) -> None:
+def set_password(username: str = USERNAME, email: str = EMAIL) -> None:
     """Set (or reset) a user's password. Also clears any brute-force
     lockout and revokes every one of the user's active sessions — a
     password reset is exactly the moment you don't want an already-live
     session (possibly under the old, compromised password) to keep working."""
+    _one_person(username, email)
     password = typer.prompt("New password", hide_input=True, confirmation_prompt=True)
 
     async def _do() -> None:
-        user = await _get_user_or_exit(email)
+        user = await _get_user_or_exit(username, email)
         validate_password_strength(
-            password, min_score=arc.authn.min_password_score(), user_inputs=[user["email"]]
+            password, min_score=arc.authn.min_password_score(), user_inputs=[user["email"], user["username"] or ""]
         )
 
         await arc.relay.save(
@@ -304,7 +336,7 @@ def set_password(email: str = typer.Option(..., "--email")) -> None:
         await arc.authn.clear_login_failures(user)
         revoked = await arc.authn.revoke_user_sessions(user["id"])
         console.print(
-            f"[bold green]{user['email']}: password updated, {revoked} active session(s) revoked.[/bold green]"
+            f"[bold green]{_shown(user)}: password updated, {revoked} active session(s) revoked.[/bold green]"
         )
 
     with _friendly_errors():
@@ -318,7 +350,7 @@ def list_users(
         None,
         "-q",
         "--query",
-        help="Only show users whose email starts with this (case-insensitive).",
+        help="Only show users whose username or email starts with this (case-insensitive).",
     ),
 ) -> None:
     async def _do() -> None:
@@ -326,21 +358,22 @@ def list_users(
         # fetch would silently drop matching users, not just show fewer.
         users = await arc.relay.list(
             "_users",
-            fields=["email", "status", "has_roles", "max_sessions", "locked_until"],
-            order_by=["email"],
+            fields=["username", "email", "status", "has_roles", "max_sessions", "locked_until"],
+            order_by=["username", "email"],
             limit=None,
         )
         if role:
             users = [u for u in users if role in (u.get("has_roles") or [])]
         if query:
             q = query.strip().lower()
-            users = [u for u in users if u["email"].lower().startswith(q)]
+            users = [u for u in users if u["email"].lower().startswith(q) or (u["username"] or "").startswith(q)]
 
         table = Table()
-        for col in ("Email", "Status", "Roles", "Max Sessions", "Locked Until"):
+        for col in ("Username", "Email", "Status", "Roles", "Max Sessions", "Locked Until"):
             table.add_column(col)
         for u in users:
             table.add_row(
+                u["username"] or "-",
                 u["email"],
                 u["status"],
                 ", ".join(u.get("has_roles") or []) or "-",
@@ -349,6 +382,63 @@ def list_users(
             )
         console.print(table)
         console.print(f"[dim]{len(users)} user(s)[/dim]")
+
+    with _friendly_errors():
+        _run(_do())
+
+
+@app.command(name="fill-usernames")
+def fill_usernames(yes: bool = typer.Option(False, "--yes", "-y")) -> None:
+    """Give every user without a username one, made from the part of their email before the '@'. Shows the list and
+    asks before saving. For a project from before usernames were required; follow it with convert-records."""
+
+    async def _do() -> None:
+        users = await arc.relay.list("_users", fields=["id", "username", "email"], order_by=["email"], limit=None)
+        missing = [u for u in users if not u["username"]]
+        if not missing:
+            console.print("[dim]every user has a username.[/dim]")
+            return
+        names = usernames.propose(missing, [u["username"] for u in users if u["username"]], RESERVED_USERNAMES)
+        table = Table("Email", "New username")
+        for u in missing:
+            table.add_row(u["email"], names[u["id"]])
+        console.print(table)
+        console.print(f"About to give {len(missing)} user(s) a username. A username can't be changed afterwards.")
+        _confirm_or_abort(yes)
+        for u in missing:
+            await arc.relay.save("_users", {"id": u["id"], "username": names[u["id"]]})
+        console.print(f"[bold green]{len(missing)} username(s) saved.[/bold green]")
+
+    with _friendly_errors():
+        _run(_do())
+
+
+@app.command(name="convert-records")
+def convert_records(yes: bool = typer.Option(False, "--yes", "-y")) -> None:
+    """Replace the email with the username wherever the database says who did something: created_by, updated_by, the
+    audit trail, the Trash, background jobs and saved views. Shows how many rows and asks first; every table or none.
+
+    Take a backup first (`arc backup`), and stop the server and the workers: the tables are locked meanwhile."""
+
+    async def _do() -> None:
+        async with arc.pgdb.acquire() as conn:
+            without = await conn.fetchval("SELECT count(*) FROM _users WHERE username IS NULL")
+            if without:
+                err_console.print(f"{without} user(s) have no username yet. Run `arc authn fill-usernames` first.")
+                raise typer.Exit(code=1)
+            counts = await usernames.count_records(conn)
+            if not counts:
+                console.print("[dim]nothing to convert.[/dim]")
+                return
+            table = Table("Table", "Rows")
+            for name, count in counts.items():
+                table.add_row(name, f"{count:,}")
+            console.print(table)
+            console.print(f"About to change {sum(counts.values()):,} row(s) in {len(counts)} table(s).")
+            _confirm_or_abort(yes)
+            async with conn.transaction():
+                changed = await usernames.convert_records(conn)
+        console.print(f"[bold green]changed {sum(changed.values()):,} row(s).[/bold green]")
 
     with _friendly_errors():
         _run(_do())
@@ -392,13 +482,13 @@ def delete_role(
 
         # Correctness-critical: every user holding this role must be found,
         # or delete-role would silently leave it dangling past the cap.
-        all_users = await arc.relay.list("_users", fields=["id", "email", "has_roles"], limit=None)
+        all_users = await arc.relay.list("_users", fields=["id", "username", "email", "has_roles"], limit=None)
         affected = [u for u in all_users if name in (u.get("has_roles") or [])]
 
         if affected:
             console.print(f"This will remove role '{name}' from {len(affected)} user(s):")
             for u in affected:
-                console.print(f"  - {u['email']}")
+                console.print(f"  - {_shown(u)}")
         console.print(f"...and permanently delete the role '{name}'.")
         _confirm_or_abort(yes)
 
@@ -438,25 +528,26 @@ def list_roles() -> None:
 # ------------------------------------------------------------------------ #
 @app.command(name="clear-sessions")
 def clear_sessions(
-    email: str = typer.Option(None, "--email"),
+    username: str = USERNAME,
+    email: str = EMAIL,
     all_: bool = typer.Option(False, "--all"),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
-    """Revoke active sessions — --email for one user, --all for every
+    """Revoke active sessions — --username (or --email) for one user, --all for every
     active session in the system. Revokes (sets revoked_at), never hard-
     deletes — _sessions stays an honest history log; see prune-sessions
     for actually removing old rows."""
-    if bool(email) == all_:
-        err_console.print("specify exactly one of --email or --all.")
+    if sum([bool(username), bool(email), all_]) != 1:
+        err_console.print("specify exactly one of --username, --email or --all.")
         raise typer.Exit(code=1)
 
     async def _do() -> None:
         filters = {"revoked_at": {"is_null": True}}
         scope_desc = "ALL users"
-        if email:
-            user = await _get_user_or_exit(email)
+        if username or email:
+            user = await _get_user_or_exit(username, email)
             filters["user"] = user["id"]
-            scope_desc = user["email"]
+            scope_desc = _shown(user)
 
         # Correctness-critical: --all must catch EVERY active session, or
         # this silently under-revokes past DEFAULT_LIST_LIMIT.
@@ -516,22 +607,23 @@ def prune_sessions(
 # Impersonation
 # ------------------------------------------------------------------------ #
 @app.command(name="browse-as")
-def browse_as(email: str = typer.Option(..., "--email")) -> None:
-    """Issue a short-lived, single-use impersonation ticket for EMAIL and
+def browse_as(username: str = USERNAME, email: str = EMAIL) -> None:
+    """Issue a short-lived, single-use impersonation ticket for a user and
     open a browser straight into an authenticated session as that user —
     admin/support tooling, not a normal login path. The ticket link itself
     expires in authn_impersonation_ticket_ttl_seconds and can only ever be
     consumed once (authn/api/auth_api.py's impersonate()); the session it
     creates is a REAL row in _sessions, revokable the same way as any
-    other (`arc authn clear-sessions --email ...`), and shows up like any
+    other (`arc authn clear-sessions --username ...`), and shows up like any
     other session on that user's account — this is not a hidden or
     separately-tracked kind of access."""
+    _one_person(username, email)
 
     async def _do() -> None:
-        user = await _get_user_or_exit(email)
+        user = await _get_user_or_exit(username, email)
         if user["status"] != "Active":
             err_console.print(
-                f"{user['email']} is not Active (status={user['status']}) — cannot impersonate."
+                f"{_shown(user)} is not Active (status={user['status']}) — cannot impersonate."
             )
             raise typer.Exit(code=1)
 
@@ -556,7 +648,7 @@ def browse_as(email: str = typer.Option(..., "--email")) -> None:
 
         url = f"{public_url.rstrip('/')}/impersonate?ticket={raw_token}"
         console.print(
-            f"[bold green]opening browser as {user['email']}[/bold green] "
+            f"[bold green]opening browser as {_shown(user)}[/bold green] "
             f"(link expires in {ttl_seconds}s, single-use)"
         )
 
@@ -624,15 +716,16 @@ def clear_access_key(
     key: str = typer.Argument(
         None, help="A specific key's prefix (the safe-to-display 'ak_...' identifier)."
     ),
-    email: str = typer.Option(None, "--email"),
+    username: str = USERNAME,
+    email: str = EMAIL,
     all_: bool = typer.Option(False, "--all"),
     yes: bool = typer.Option(False, "--yes", "-y"),
 ) -> None:
-    """Revoke access key(s) — a specific KEY prefix, --email for all of one
-    user's keys, or --all for every active key in the system. Same
+    """Revoke access key(s) — a specific KEY prefix, --username (or --email) for all
+    of one user's keys, or --all for every active key in the system. Same
     revoke-not-delete distinction as clear-sessions; see prune-access-keys."""
-    if sum([bool(key), bool(email), all_]) != 1:
-        err_console.print("specify exactly one of KEY (prefix), --email, or --all.")
+    if sum([bool(key), bool(username), bool(email), all_]) != 1:
+        err_console.print("specify exactly one of KEY (prefix), --username, --email, or --all.")
         raise typer.Exit(code=1)
 
     async def _do() -> None:
@@ -648,10 +741,10 @@ def clear_access_key(
         else:
             filters = {"revoked_at": {"is_null": True}}
             scope_desc = "ALL access keys"
-            if email:
-                user = await _get_user_or_exit(email)
+            if username or email:
+                user = await _get_user_or_exit(username, email)
                 filters["user"] = user["id"]
-                scope_desc = f"{user['email']}'s access keys"
+                scope_desc = f"{_shown(user)}'s access keys"
             # Correctness-critical: --all/no-scope must catch EVERY active
             # key, or this silently under-revokes past DEFAULT_LIST_LIMIT.
             keys = await arc.relay.list(

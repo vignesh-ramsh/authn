@@ -177,8 +177,8 @@ async def _authenticate_credentials(
 
     # Two lookup fields, one auth path — a real second capability (not
     # every "add a field" also means "and let it authenticate with"), added
-    # because it was explicitly asked for. email stays the primary/default
-    # identifier; username is a genuine alternative, not a fallback alias.
+    # because it was explicitly asked for. Either one signs a person in;
+    # whichever they type, their username is what ARC records (Identity).
     if email:
         email = email.strip().lower()
         lookup, identifier = {"email": email}, email
@@ -846,7 +846,7 @@ async def reset_password(token: str, new_password: str, client_ip: str | None = 
             validate_password_strength,
             new_password,
             min_score=arc.authn.min_password_score(),
-            user_inputs=[user["email"]],
+            user_inputs=[user["email"], user["username"] or ""],
         )
     except PasswordPolicyError as exc:
         arc.relay.throw(str(exc), status=400, code="weak_password")

@@ -34,7 +34,7 @@ async def third_batch_fails(job, table):
 
 async def main(check):
     retention.BATCH_SIZE = 10
-    user = await arc.relay.save("_users", {"email": "old@example.com", "password_hash": "x"})
+    user = await arc.relay.save("_users", {"username": "old", "email": "old@example.com", "password_hash": "x"})
     for i in range(35):
         await arc.relay.save("_password_resets", {"user": user["id"], "token_hash": f"h{i}", "expires_at": arc.tz.ago(days=900)})
     await arc.relay.save("_password_resets", {"user": user["id"], "token_hash": "new", "expires_at": arc.tz.add(seconds=600)})

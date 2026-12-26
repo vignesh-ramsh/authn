@@ -43,7 +43,7 @@ def _signs_in(monkeypatch, *, key_ips, user_ips, client_ip):
     rows = {
         "_access_keys": {"id": "k1", "user": "u1", "revoked_at": None, "expires_at": None,
                          "key_hash": arc.hash(RAW), "scopes": [], "allowed_ips": key_ips},
-        "_users": {"id": "u1", "email": "a@x.io", "has_roles": [], "status": "Active", "allowed_ips": user_ips},
+        "_users": {"id": "u1", "username": "a", "email": "a@x.io", "has_roles": [], "status": "Active", "allowed_ips": user_ips},
     }
 
     async def get(table, where, fields=None):

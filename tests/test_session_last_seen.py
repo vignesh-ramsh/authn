@@ -49,7 +49,7 @@ def _signed_in(provider):
     """A provider whose session cache already knows TOKEN (the usual request: no database read)."""
 
     async def cached(token_hash):
-        return {"status": "Active", "user_id": "u1", "email": "a@example.com", "roles": ["Staff"]}
+        return {"status": "Active", "user_id": "u1", "username": "ann", "email": "a@example.com", "roles": ["Staff"]}
 
     provider._cache_get_session = cached
     return provider
@@ -113,7 +113,7 @@ def test_a_session_that_is_refused_is_not_marked_seen(world):
     provider = AuthnProvider(None)
 
     async def inactive(token_hash):
-        return {"status": "Disabled", "user_id": "u1", "email": "a@example.com", "roles": []}
+        return {"status": "Disabled", "user_id": "u1", "username": "ann", "email": "a@example.com", "roles": []}
 
     provider._cache_get_session = inactive
     assert asyncio.run(provider._resolve_session(TOKEN, {"headers": []})) is None

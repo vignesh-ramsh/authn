@@ -14,7 +14,7 @@ PASSWORD = "Corr3ct-horse-" + secrets.token_hex(6)
 async def new_user(name, **fields):
     email = f"{name}@example.com"
     fields = {"status": "Active", "has_roles": [], **fields}
-    row = await arc.relay.save("_users", {"email": email, "password_hash": await arc.authn.hash_password(PASSWORD), **fields})
+    row = await arc.relay.save("_users", {"username": name, "email": email, "password_hash": await arc.authn.hash_password(PASSWORD), **fields})
     return email, row["id"]
 
 
