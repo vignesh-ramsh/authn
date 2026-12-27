@@ -54,18 +54,6 @@ async def rules(check):
     check("a form that sends it back unchanged is fine", saved["username"] == "kim" and saved["full_name"] == "Kim", saved)
 
 
-async def commands(check):
-    code, out = await run_arc("authn", "create-user", "--email", "new@example.com", "--random-password")
-    check("arc authn create-user without --username is refused", code != 0 and "--username" in out, out)
-    code, out = await run_arc("authn", "create-user", "--username", "New", "--email", "new@example.com", "--random-password")
-    check("with it, the user is made", code == 0 and await arc.relay.exists("_users", {"username": "new"}), out)
-    results = [
-        (await run_arc("authn", "set-status", *who, "Inactive"))[0] == 0
-        for who in (["--username", "new"], ["--email", "new@example.com"], [], ["--username", "new", "--email", "new@example.com"])
-    ]
-    check("a command takes the username or the email, exactly one", results == [True, True, False, False], results)
-
-
 async def moving(check):
     # as in the database of a project from before: the column was not required yet
     await arc.pgdb.execute("ALTER TABLE _users ALTER COLUMN username DROP NOT NULL")
@@ -123,7 +111,7 @@ async def moving(check):
 
 
 async def main(check):
-    for part in (rules, commands, moving):
+    for part in (rules, moving):
         await part(check)
 
 

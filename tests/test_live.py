@@ -13,6 +13,6 @@ def project(tmp_path_factory):
         yield project
 
 
-@pytest.mark.parametrize("script", ["clean_up", "sign_in", "usernames"])
+@pytest.mark.parametrize("script", ["clean_up", "commands", "sign_in", "usernames"])
 def test_live(project, script):
     project.run(Path(__file__).parent / "live" / f"{script}.py")
