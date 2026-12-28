@@ -800,7 +800,7 @@ class AuthnProvider:
 
         Saved on its own (new_transaction): the sign-in it counts is about to be answered with an error,
         which undoes everything else the API call wrote."""
-        row = await arc.relay.sql_one(
+        rows = await arc.relay.sql(
             'UPDATE "_users" SET '
             "failed_login_count = COALESCE(failed_login_count, 0) + 1, "
             "locked_until = CASE WHEN COALESCE(failed_login_count, 0) + 1 >= $2 "
@@ -811,7 +811,7 @@ class AuthnProvider:
             arc.tz.add(seconds=self.lockout_seconds()),
             new_transaction=True,
         )
-        return int(row["failed_login_count"]) if row else 0
+        return int(rows[0]["failed_login_count"]) if rows else 0
 
     # ------------------------------------------------------------------ #
     # Sign-in attempts per typed name (_login_failures). The account lock above stays the
@@ -832,8 +832,8 @@ class AuthnProvider:
 
     async def login_failure_lock(self, key: str) -> datetime | None:
         """When the name's lock ends, if it is locked right now; None otherwise."""
-        row = await arc.relay.sql_one('SELECT locked_until FROM "_login_failures" WHERE name_hash = $1', key)
-        locked_until = row["locked_until"] if row else None
+        rows = await arc.relay.sql('SELECT locked_until FROM "_login_failures" WHERE name_hash = $1', key)
+        locked_until = rows[0]["locked_until"] if rows else None
         return locked_until if locked_until is not None and locked_until > arc.tz.utcnow() else None
 
     async def record_login_failure(self, key: str) -> dict:
@@ -847,7 +847,7 @@ class AuthnProvider:
         lock_ends = arc.tz.add(seconds=self.lockout_seconds())
         restart = '"_login_failures".locked_until IS NOT NULL AND "_login_failures".locked_until <= $4'
         new_count = f'(CASE WHEN {restart} THEN 1 ELSE "_login_failures".failed_count + 1 END)'
-        row = await arc.relay.sql_one(
+        rows = await arc.relay.sql(
             'INSERT INTO "_login_failures" (name_hash, failed_count, locked_until, last_failed_at) '
             "VALUES ($1, 1, CASE WHEN 1 >= $2 THEN $3::timestamptz END, $4) "
             "ON CONFLICT (name_hash) DO UPDATE SET "
@@ -861,6 +861,7 @@ class AuthnProvider:
             now,
             new_transaction=True,
         )
+        row = rows[0] if rows else None
         return self._attempts_state(int(row["failed_count"]) if row else threshold, row["locked_until"] if row else lock_ends)
 
     def lock_state(self, locked_until: datetime) -> dict:
@@ -905,7 +906,7 @@ class AuthnProvider:
         Spent for good (new_transaction), even if the rest of the API call fails."""
         if table not in _ONE_TIME_TOKEN_TABLES:
             raise ValueError(f"{table!r} is not a single-use token table")
-        return await arc.relay.sql_one(
+        rows = await arc.relay.sql(
             f'UPDATE "{table}" SET used_at = $1 '
             "WHERE token_hash = $2 AND used_at IS NULL AND expires_at > $1 "
             'RETURNING id, "user"',
@@ -913,6 +914,7 @@ class AuthnProvider:
             token_hash,
             new_transaction=True,
         )
+        return rows[0] if rows else None
 
     # ------------------------------------------------------------------ #
     # Signing-key MFA — one shared table (_mfa_challenges) for both an
@@ -978,7 +980,7 @@ class AuthnProvider:
         column is `nonce` (stored plain, never hashed - see
         issue_mfa_challenge's own docstring for why); it also needs
         `session_type` back, which the generic helper doesn't return."""
-        return await arc.relay.sql_one(
+        rows = await arc.relay.sql(
             'UPDATE "_mfa_challenges" SET used_at = $1 '
             "WHERE nonce = $2 AND used_at IS NULL AND expires_at > $1 "
             'RETURNING id, "user", session_type',
@@ -986,6 +988,7 @@ class AuthnProvider:
             nonce,
             new_transaction=True,  # used up even though a wrong signature is answered with an error
         )
+        return rows[0] if rows else None
 
     # ------------------------------------------------------------------ #
     # last_used_at — throttled (see ACCESS_KEY_TOUCH_THROTTLE_SECONDS) and,
@@ -1064,7 +1067,7 @@ class AuthnProvider:
         what still works (not revoked, not expired)."""
         now = arc.tz.utcnow()
         try:
-            row = await arc.relay.sql_one(
+            rows = await arc.relay.sql(
                 "SELECT "
                 '(SELECT count(*) FROM "_users" WHERE status = $1) AS users, '
                 '(SELECT count(*) FROM "_roles") AS roles, '
@@ -1074,6 +1077,7 @@ class AuthnProvider:
                 "Active",
                 now,
             )
+            row = rows[0]
         except Exception as exc:  # noqa: BLE001 - a database that does not answer is the finding, shown on the page
             return {
                 "ok": False,

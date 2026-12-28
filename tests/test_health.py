@@ -13,13 +13,13 @@ from authn import AuthnProvider
 def _relay(monkeypatch, *, row=None, error=None):
     seen = {}
 
-    async def sql_one(statement, *params):
+    async def sql(statement, *params):
         seen["statement"], seen["params"] = statement, params
         if error:
             raise error
-        return row
+        return [row]
 
-    monkeypatch.setattr(arc, "relay", SimpleNamespace(sql_one=sql_one), raising=False)
+    monkeypatch.setattr(arc, "relay", SimpleNamespace(sql=sql), raising=False)
     monkeypatch.setattr(arc, "tz", SimpleNamespace(utcnow=lambda: datetime(2026, 12, 9, tzinfo=timezone.utc)), raising=False)
     return seen
 
