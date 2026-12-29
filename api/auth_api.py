@@ -44,6 +44,13 @@ def _require_identity(identity):
     return identity
 
 
+def _require_session(identity: Any, what: str) -> None:
+    """For what a person does with their own account. An access key is given to a program for its work: whoever gets
+    hold of one must not be able to sign its owner out or end their other keys."""
+    if identity.auth_method != "session":
+        arc.relay.throw(f"Sign in to {what}. An access key cannot do this.", status=403, code="session_required")
+
+
 def _profile(user: dict) -> dict:
     """The shape login()/whoami() both return — never the raw session
     token (that only ever travels via the httpOnly Set-Cookie itself, not
@@ -358,50 +365,50 @@ async def _mint_session(
     are written once, not kept in sync by hand between two call sites."""
     # Count-then-insert is a race without this: two concurrent logins for
     # the same user could both see "under the cap" and both insert,
-    # exceeding max_sessions (docs/review-2026-07-14.md L4). Same lock() primitive
-    # save()'s own match_on upsert already uses — real guarantee with
-    # redix installed, a weaker in-process-only one otherwise, same
-    # documented tradeoff as every other arc.relay.lock() use.
-    async with arc.relay.lock(f"login:sessions:{user['id']}"):
-        active_sessions = await arc.relay.count(
-            "_sessions",
-            filters={
-                "user": user["id"],
-                "revoked_at": {"is_null": True},
-                "expires_at": {"gt": arc.tz.utcnow()},
-            },
+    # exceeding max_sessions (docs/review-2026-07-14.md L4). A lock of the
+    # database, not arc.relay.lock(): it lasts until this call's own commit,
+    # when the next one can see the session, it holds for every server, and
+    # people can still sign in while Redis is away.
+    await arc.relay.sql("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", f"login:sessions:{user['id']}")
+    active_sessions = await arc.relay.count(
+        "_sessions",
+        filters={
+            "user": user["id"],
+            "revoked_at": {"is_null": True},
+            "expires_at": {"gt": arc.tz.utcnow()},
+        },
+    )
+    if user["max_sessions"] is not None and active_sessions >= user["max_sessions"]:
+        # extra.sessions rides along on the SAME error a plain client
+        # already handles (parseError's existing {error, code} path
+        # still works unchanged) — a client that knows to look for it
+        # can offer "log one of these out and retry" instead of a dead-
+        # end message; one that doesn't just shows the message as
+        # before. See RelayError.extra's own docstring for why this is
+        # a response field, not a second round trip.
+        arc.relay.throw(
+            "Maximum active sessions reached — log out an existing session first.",
+            status=403,
+            code="max_sessions_reached",
+            extra={"sessions": await _active_sessions_summary(user["id"])},
         )
-        if user["max_sessions"] is not None and active_sessions >= user["max_sessions"]:
-            # extra.sessions rides along on the SAME error a plain client
-            # already handles (parseError's existing {error, code} path
-            # still works unchanged) — a client that knows to look for it
-            # can offer "log one of these out and retry" instead of a dead-
-            # end message; one that doesn't just shows the message as
-            # before. See RelayError.extra's own docstring for why this is
-            # a response field, not a second round trip.
-            arc.relay.throw(
-                "Maximum active sessions reached — log out an existing session first.",
-                status=403,
-                code="max_sessions_reached",
-                extra={"sessions": await _active_sessions_summary(user["id"])},
-            )
 
-        token = secrets.token_urlsafe(32)
-        ttl = arc.authn.session_ttl_seconds(session_type)
-        expires_at = arc.tz.add(seconds=ttl)
-        await arc.relay.save(
-            "_sessions",
-            {
-                "user": user["id"],
-                "token_hash": arc.hash(token),
-                "session_type": session_type,
-                "expires_at": expires_at,
-                "ip_address": client_ip,
-                "user_agent": (headers or {}).get("user-agent"),
-                "last_seen_at": arc.tz.utcnow(),
-                "mfa_method": mfa_method,
-            },
-        )
+    token = secrets.token_urlsafe(32)
+    ttl = arc.authn.session_ttl_seconds(session_type)
+    expires_at = arc.tz.add(seconds=ttl)
+    await arc.relay.save(
+        "_sessions",
+        {
+            "user": user["id"],
+            "token_hash": arc.hash(token),
+            "session_type": session_type,
+            "expires_at": expires_at,
+            "ip_address": client_ip,
+            "user_agent": (headers or {}).get("user-agent"),
+            "last_seen_at": arc.tz.utcnow(),
+            "mfa_method": mfa_method,
+        },
+    )
     return _session_response(
         _profile(user),
         token=token,
@@ -598,6 +605,7 @@ async def set_my_theme(theme: str, identity=None) -> dict:
     same "DB/API tier enforces shape, app tier enforces meaning" split
     pgdb's SELECT fields already use elsewhere."""
     identity = _require_identity(identity)
+    _require_session(identity, "change the theme")
     theme = theme.strip()
     if not theme or len(theme) > 60:
         arc.relay.throw("Theme must be a non-empty name, 60 characters or fewer.", code="invalid_theme")
@@ -783,7 +791,7 @@ async def forgot_password(email: str, client_ip: str | None = None) -> dict:
     # with `mail` absent; the hasattr() check above guarantees it's actually
     # installed by the time this line runs. Same narrow, precedented shape
     # as authn.cli importing pgdb.validation.ValidationError directly.
-    from mail import AccountNotFoundError, TemplateNotFoundError
+    from mail import AccountNotFoundError, TemplateNotFoundError, TemplateValueError
 
     reset_url = f"{public_url.rstrip('/')}/{UI_PREFIX}/reset-password?token={raw_token}"
     try:
@@ -792,9 +800,9 @@ async def forgot_password(email: str, client_ip: str | None = None) -> dict:
             template="password_reset",
             context={"email": email, "reset_url": reset_url, "ttl_minutes": ttl_seconds // 60},
         )
-    except (AccountNotFoundError, TemplateNotFoundError):
-        # A real operator-configuration gap (no default MailAccount, or no
-        # "password_reset" MailTemplate row) — not something a caller's
+    except (AccountNotFoundError, TemplateNotFoundError, TemplateValueError):
+        # A real operator-configuration gap (no default MailAccount, no
+        # "password_reset" MailTemplate row, or one that uses other names) — not something a caller's
         # input caused, so it's safe to surface distinctly rather than
         # folding it into the generic response above.
         arc.relay.throw(_MAIL_NOT_CONFIGURED, status=501, code="not_implemented")
@@ -931,14 +939,9 @@ async def create_access_key(
     label: str, scopes: list[str], allowed_ips: list[str] | None = None, identity=None
 ) -> dict:
     identity = _require_identity(identity)
-    # A signed-in person only. A key that could make keys could make one without its own IP list or expiry, and
-    # whoever held it would be out from under both.
-    if identity.auth_method != "session":
-        arc.relay.throw(
-            "Sign in to create an access key. An access key cannot create one.",
-            status=403,
-            code="session_required",
-        )
+    # A key that could make keys could make one without its own IP list or expiry, and whoever held it would be out
+    # from under both.
+    _require_session(identity, "create an access key")
     # Unconditional, checked BEFORE the subset check below — a Superuser's
     # own identity.roles legitimately contains "*" (injected by
     # resolve_identity's session path), which would otherwise make
@@ -973,6 +976,7 @@ async def create_access_key(
 @arc.relay.whitelist(methods=["POST"], roles=["*"], path="/access-keys/revoke")
 async def revoke_access_key(key_id: str, identity=None) -> dict:
     identity = _require_identity(identity)
+    _require_session(identity, "revoke an access key")
     row = await arc.relay.get("_access_keys", key_id, ["user", "key_prefix"])
     if row is None or str(row["user"]) != identity.user_id:
         arc.relay.throw("Access key not found.", status=404, code="not_found")
@@ -983,12 +987,15 @@ async def revoke_access_key(key_id: str, identity=None) -> dict:
 
 @arc.relay.whitelist(methods=["GET"], roles=["*"], path="/sessions")
 async def list_sessions(identity=None) -> list[dict]:
+    """The caller's sessions that are signed in now, all of them. `revoked_at` is therefore always null; it stays in the
+    answer for clients that read it."""
     identity = _require_identity(identity)
     rows = await arc.relay.list(
         "_sessions",
         fields=["id", "session_type", "expires_at", "revoked_at", "ip_address"],
-        filters={"user": identity.user_id},
+        filters={"user": identity.user_id, "revoked_at": {"is_null": True}, "expires_at": {"gt": arc.tz.utcnow()}},
         order_by=["-expires_at"],
+        limit=None,
     )
     return [
         {
@@ -1005,6 +1012,7 @@ async def list_sessions(identity=None) -> list[dict]:
 @arc.relay.whitelist(methods=["POST"], roles=["*"], path="/sessions/revoke")
 async def revoke_session(session_id: str, identity=None) -> dict:
     identity = _require_identity(identity)
+    _require_session(identity, "end a session")
     row = await arc.relay.get("_sessions", session_id, ["user", "token_hash"])
     if row is None or str(row["user"]) != identity.user_id:
         arc.relay.throw("Session not found.", status=404, code="not_found")

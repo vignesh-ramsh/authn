@@ -79,10 +79,8 @@ async def invalidate_cache_after_commit(ctx):
     re-caches the old roles/status/allowed_ips for the rest of the session's TTL. Clearing again
     after the commit closes the window: from here on any read sees the new row.
 
-    Kept alongside the pre-commit clear on purpose: that one makes a Redis failure roll the write
-    back, so a change never commits with a cache it could not clear. This one cannot roll anything
-    back (relay logs and swallows after_commit errors), so it retries a few times and logs loudly if
-    Redis stays unreachable, because then a stale entry can survive until its TTL."""
+    A Redis that does not answer is authn's to deal with (AuthnProvider._clear_cached): the entries are
+    deleted as soon as it is back. What is retried here is the read of the user's sessions and keys."""
     if ctx.old is None or ctx.new is None:
         return  # a new user has no cache entries; a delete is not a role/status change
     if not any(ctx.old.get(field) != ctx.new.get(field) for field in _CACHED_FIELDS):

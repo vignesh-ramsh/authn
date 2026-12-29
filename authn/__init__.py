@@ -81,7 +81,7 @@ _logger = logging.getLogger("authn")
 _FALLBACK_DICT_PRUNE_THRESHOLD = 4096
 
 #: how many session cache entries revoke_all_sessions() clears at once
-_COMMIT_CLEAR_ATTEMPTS = 3
+_CLEAR_RETRY_SECONDS = 1.0
 _SESSION_CACHE_CLEAR_CHUNK = 200
 
 SESSION_TTL_HOURS_KEY = "authn_session_ttl_hours"
@@ -178,11 +178,10 @@ MAX_IDENTIFIER_LENGTH = 255
 #: The tables consume_one_time_token() may touch - interpolated into SQL, so a closed list.
 _ONE_TIME_TOKEN_TABLES = frozenset({"_password_resets", "_impersonation_tickets"})
 
-# An access key's redix cache entry is capped at this TTL even when the key
-# itself never expires (expires_at is None) — bounds how long a missed
-# invalidation (a bug, not the normal path — see hooks/_users.py) could stay
-# stale; self-heals within this window regardless.
-DEFAULT_ACCESS_KEY_CACHE_TTL_SECONDS = 3600
+# How long a session or an access key is cached at most. It bounds how long a revoked one could still be honoured when
+# its entry could not be deleted (Redis was away, and this process ended before it was back). Short, because all it
+# saves is two small reads.
+CREDENTIAL_CACHE_SECONDS = 300
 
 # How often one access key's last_used_at is allowed to actually write to
 # the DB — every cache-hit-or-miss request "uses" the key, but writing on
@@ -381,6 +380,9 @@ class AuthnProvider:
         # task via the event loop, so a task with nothing else referencing
         # it can be garbage-collected mid-flight and silently cancelled.
         self._background_tasks: set[asyncio.Task] = set()
+        #: cache entries that could not be deleted because Redis did not answer -> until when they can exist
+        self._uncleared: dict[str, float] = {}
+        self._clearing: asyncio.Task | None = None
 
     # ------------------------------------------------------------------ #
     # Password hashing - the one place every caller (login, password
@@ -568,9 +570,8 @@ class AuthnProvider:
     # Cache READS/WRITES degrade to the DB on a redix failure (the cache is
     # only ever a speed-up over an always-correct DB path — Redis being down
     # must not take authentication down with it, docs/Review-2026-07-17 B3).
-    # Cache INVALIDATION (invalidate_*, below) deliberately still raises:
-    # a role revocation whose cache-clear failed must roll the write back,
-    # not silently commit with a stale grant left honored (§3.13).
+    # Cache INVALIDATION (invalidate_*, below) does not stop the change
+    # either: it is repeated until Redis answers (_clear_cached).
     async def _cache_get_session(self, token_hash: str) -> dict | None:
         if self._redix is None:
             return None
@@ -607,7 +608,7 @@ class AuthnProvider:
                         "allowed_ips": allowed_ips,
                     }
                 ),
-                ex=ttl_seconds,
+                ex=min(ttl_seconds, CREDENTIAL_CACHE_SECONDS),
             )
         except Exception as exc:
             _logger.warning("session cache write failed (%s) — continuing uncached", exc)
@@ -616,31 +617,52 @@ class AuthnProvider:
         await self._clear_cached(f"session:{token_hash}")
 
     async def _clear_cached(self, key: str) -> None:
-        """Clears a cached credential now, and again once the transaction this is called in has committed.
+        """Clears a cached credential now, and again once the transaction this is called in has committed, because
+        until the commit another request still reads the old row and would cache it again.
 
-        Now, because a Redis failure must stop the change (a revoked session that stays honoured is worse
-        than an error). Again, because until the commit another request still reads the old row and would
-        cache it for the rest of its TTL (the same two steps as hooks/_users.py's)."""
+        A Redis that does not answer does not stop the change. The database says who may come in, and while Redis is
+        away every request asks the database; refusing would only leave the session signed in. What must not happen is
+        that the old entry is there when Redis is back: it is deleted as soon as that is possible (_clear_later), and
+        CREDENTIAL_CACHE_SECONDS bounds what is left if this process ends before."""
         if self._redix is None:
             return
-        await self._redix.delete(key)
+        if self._uncleared:  # one has just failed: no need to wait for the same answer again
+            self._clear_when_back(key)
+        else:
+            try:
+                await self._redix.delete(key)
+            except Exception as exc:  # noqa: BLE001 - see above
+                self._clear_when_back(key, exc)
         await arc.relay.on_commit(lambda: self._clear_after_commit(key))
 
     async def _clear_after_commit(self, key: str) -> None:
-        for attempt in range(1, _COMMIT_CLEAR_ATTEMPTS + 1):
-            try:
-                await self._redix.delete(key)
-                return
-            except Exception as exc:  # noqa: BLE001 - the change is saved; retry, then report
-                if attempt == _COMMIT_CLEAR_ATTEMPTS:
-                    # not the key itself: it holds the hash a session is found by
-                    _logger.error(
-                        "could not clear a %s cache entry after the commit (%s); it may be honored until its TTL",
-                        key.split(":")[0],
-                        exc,
-                    )
-                    return
-                await asyncio.sleep(0.2 * attempt)
+        if self._uncleared:
+            self._clear_when_back(key)
+            return
+        try:
+            await self._redix.delete(key)
+        except Exception as exc:  # noqa: BLE001 - the change is saved
+            self._clear_when_back(key, exc)
+
+    def _clear_when_back(self, key: str, exc: Exception | None = None) -> None:
+        """Have `key` deleted once Redis answers again. After CREDENTIAL_CACHE_SECONDS the entry is gone by itself."""
+        if exc is not None and not self._uncleared:
+            _logger.warning("could not clear a cached session or key (%s): trying again until it works", exc)
+        self._uncleared[key] = time.monotonic() + CREDENTIAL_CACHE_SECONDS
+        if self._clearing is None or self._clearing.done():
+            self._clearing = asyncio.create_task(self._clear_later())
+
+    async def _clear_later(self) -> None:
+        while self._uncleared:
+            await asyncio.sleep(_CLEAR_RETRY_SECONDS)
+            for key, until in list(self._uncleared.items()):
+                if time.monotonic() < until:
+                    try:
+                        await self._redix.delete(key)
+                    except Exception:  # noqa: BLE001 - still away
+                        break
+                if self._uncleared.get(key) == until:  # not asked for again meanwhile
+                    del self._uncleared[key]
 
     # ------------------------------------------------------------------ #
     # Access-key cache — same shape/purpose as the session cache above,
@@ -674,7 +696,7 @@ class AuthnProvider:
     ) -> None:
         if self._redix is None:
             return
-        ttl_seconds = DEFAULT_ACCESS_KEY_CACHE_TTL_SECONDS
+        ttl_seconds = CREDENTIAL_CACHE_SECONDS
         if expires_at is not None:
             ttl_seconds = max(0, min(int((expires_at - arc.tz.utcnow()).total_seconds()), ttl_seconds))
         if ttl_seconds <= 0:
@@ -768,9 +790,8 @@ class AuthnProvider:
         that was. The admin "sign everyone out" action; it used to fetch every session and save them
         one at a time.
 
-        The UPDATE and the cache clearing share one transaction: clearing a cache entry deliberately
-        raises when Redis fails (a revoked session that stays honoured is worse than an error), and
-        then nothing has been revoked, so the same call can simply be repeated."""
+        The UPDATE and the cache clearing share one transaction: either all of it is done or nothing, so
+        the same call can simply be repeated."""
         now = arc.tz.utcnow()
         async with arc.pgdb.acquire() as conn, conn.transaction():
             rows = await conn.fetch(

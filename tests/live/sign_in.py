@@ -1,12 +1,13 @@
 """Signing in, through the gateway: what must be kept although the request is refused, and what must happen only once."""
 
 import asyncio
+import contextlib
 import contextvars
 import secrets
 import time
 
 import arc
-from arc.testing import http_client, run_arc, run_checks
+from arc.testing import http_client, run_arc, run_checks, until
 
 PASSWORD = "Corr3ct-horse-" + secrets.token_hex(6)
 
@@ -132,6 +133,91 @@ async def signing_out(check):
     check("a session used while signing out does not stay alive", got == (200, [200], None, 0), got)
 
 
+@contextlib.asynccontextmanager
+async def redis_away():
+    """Redis does not answer: nothing listens where this process looks for it. What it held stays there."""
+    from redis.asyncio import Redis
+
+    client, url = arc.redix._client, arc.redix.url
+    arc.redix.url = "redis://127.0.0.1:1/0"
+    arc.redix._client = Redis.from_url(arc.redix.url, socket_connect_timeout=1)
+    try:
+        yield
+    finally:
+        await arc.redix._client.aclose()
+        arc.redix._client, arc.redix.url = client, url
+        await until(lambda: asyncio.sleep(0, arc.redix._breaker.is_down), lambda down: not down)
+
+
+async def without_redis(check):
+    email, id = await new_user("outage", max_sessions=2)
+    async with http_client() as leaves, http_client() as stays, http_client() as late:
+        for client in (leaves, stays):
+            await sign_in(client, email)
+            await client.get("/whoami")  # its session is in the cache now
+        keys = [f"session:{arc.hash(c.cookies['arc_session'])}" for c in (leaves, stays)]
+        check("the sessions are cached", all([await arc.redix.get(k) for k in keys]))
+        gone, old = leaves.cookies["arc_session"], stays.cookies["arc_session"]
+        async with redis_away():
+            started = time.monotonic()
+            got = (await leaves.post("/logout", json={}, headers=csrf(leaves))).status_code, await live_sessions(id)
+            check("signing out without Redis works", got == (200, 1), got)
+            got = (await stays.post("/refresh", json={}, headers=csrf(stays))).status_code, (await stays.get("/whoami")).status_code
+            check("a refresh without Redis works", got == (200, 200), got)
+            answers = sorted(r.status_code for r in await asyncio.gather(*(sign_in(late, email) for _ in range(4))))
+            got = answers, await live_sessions(id)
+            check("signing in without Redis works, and the session limit holds", got == ([200] + [403] * 3, 2), got)
+            check("and nobody waits long", time.monotonic() - started < 10, time.monotonic() - started)
+
+        async def cached():
+            return [bool(await arc.redix.get(k)) for k in keys]
+
+        got = await until(cached, lambda found: not any(found), 5)
+        check("Redis is back: the ended sessions leave the cache", got == [False, False], got)
+        got = []
+        for token in (gone, old):
+            async with http_client() as other:
+                other.cookies.set("arc_session", token)
+                got.append((await other.get("/whoami")).status_code)
+        check("and do not let anybody in", got == [401, 401], got)
+        check("nothing is left to clear", not arc.authn._uncleared, arc.authn._uncleared)
+    ttl = await arc.redix._client.ttl(arc.redix.key_prefix + f"session:{arc.hash(stays.cookies['arc_session'])}")
+    check("a session is cached for 5 minutes at most", ttl <= 300, ttl)
+
+
+async def own_account(check):
+    """What somebody does with their own account needs a sign-in: an access key is not enough. And the list of sessions."""
+    email, id = await new_user("owner", has_roles=[])
+    async with http_client() as client, http_client() as with_key:
+        await sign_in(client, email)
+        made = (await client.post("/access-keys", json={"label": "a", "scopes": []}, headers=csrf(client))).json()
+        with_key.headers["arc-api-key"] = made["key"]
+        check("the key works", (await with_key.get("/sessions")).status_code == 200)
+        for i in range(25):
+            await arc.relay.save("_sessions", {"user": id, "token_hash": f"dead{i}", "session_type": "Fixed", "expires_at": arc.tz.add(days=99), "revoked_at": arc.tz.utcnow()})
+        listed = (await client.get("/sessions")).json()
+        check("only the live session is listed, however many ended ones there are", len(listed) == 1 and listed[0]["revoked_at"] is None, listed)
+        calls = (("/sessions/revoke", {"session_id": listed[0]["id"]}), ("/access-keys/revoke", {"key_id": made["id"]}), ("/me/theme", {"theme": "Dark"}))
+        for path, body in calls:
+            answer = await with_key.post(path, json=body)
+            check(f"{path} with an access key is refused", (answer.status_code, answer.json().get("code")) == (403, "session_required"), answer.text)
+        for path, body in reversed(calls):
+            answer = await client.post(path, json=body, headers=csrf(client))
+            check(f"{path} when signed in works", answer.status_code == 200, answer.text)
+
+
+async def too_many_sessions(check):
+    email, id = await new_user("crowded", max_sessions=1)
+    async with http_client() as first, http_client() as second:
+        await sign_in(first, email)
+        full = (await sign_in(second, email)).json()
+        second.cookies.set("arc_session", "left-over")  # an old cookie in the browser
+        body = {"email": email, "password": PASSWORD, "session_id": full["sessions"][0]["id"]}
+        answer = await second.post("/login/terminate-session", json=body)
+        check("a session can be ended from the sign-in page, whatever cookie is left", answer.status_code == 200, answer.text)
+        check("and then signing in works", (await sign_in(second, email)).status_code == 200)
+
+
 async def delete_role(check):
     await arc.relay.save("_roles", {"name": "Trial"})
     for i in range(3):
@@ -155,7 +241,7 @@ async def delete_role(check):
 
 
 async def main(check):
-    for part in (lockout, sessions, second_factor, reset_link, signing_out, delete_role):
+    for part in (lockout, sessions, second_factor, reset_link, signing_out, without_redis, own_account, too_many_sessions, delete_role):
         await part(check)
 
 

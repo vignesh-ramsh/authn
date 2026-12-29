@@ -80,7 +80,7 @@ def _friendly_errors():
     _friendly_errors() exactly."""
     try:
         yield
-    except (ValidationError, PasswordPolicyError) as exc:
+    except (ValidationError, PasswordPolicyError, arc.relay.RelayError) as exc:
         err_console.print(str(exc))
         raise typer.Exit(code=1) from exc
 

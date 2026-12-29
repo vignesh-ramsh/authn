@@ -5,7 +5,7 @@ and `_impersonation_tickets` grew for ever. Each table has a setting for how lon
 `0` keeps everything:
 
   * `_sessions`: revoked or expired for more than `authn_session_retention_days` (default 30)
-  * `_password_resets`, `_impersonation_tickets`: used or expired for more than `authn_token_retention_days`
+  * `_password_resets`, `_impersonation_tickets`, `_mfa_challenges`: used or expired for more than `authn_token_retention_days`
     (default 7)
   * `_login_failures`: no failed sign-in for more than `authn_session_retention_days` and not locked
 
@@ -29,6 +29,7 @@ _PURGES: dict[str, tuple[str, str]] = {
     "_sessions": (SESSION_RETENTION_DAYS_KEY, "revoked_at < $1 OR expires_at < $1"),
     "_password_resets": (TOKEN_RETENTION_DAYS_KEY, "used_at < $1 OR expires_at < $1"),
     "_impersonation_tickets": (TOKEN_RETENTION_DAYS_KEY, "used_at < $1 OR expires_at < $1"),
+    "_mfa_challenges": (TOKEN_RETENTION_DAYS_KEY, "used_at < $1 OR expires_at < $1"),
     # Per-name sign-in attempt counters (_login_failures): a name with no failure for as long as a
     # finished session is kept, and not locked, starts again from a full set of attempts. The same
     # for every name, real or made up, so it also keeps made-up names from piling up.

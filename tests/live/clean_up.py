@@ -44,5 +44,11 @@ async def main(check):
     left = await arc.pgdb.fetch_val("SELECT count(*) FROM _password_resets")
     check("the next run deletes the rest, and keeps a link that can still be used", left == 1, left)
 
+    for nonce, expires, used in (("live", arc.tz.add(seconds=60), None), ("old", arc.tz.ago(days=900), None), ("used", arc.tz.add(seconds=60), arc.tz.ago(days=900))):
+        await arc.relay.save("_mfa_challenges", {"user": user["id"], "nonce": nonce, "expires_at": expires, "used_at": used})
+    await arc.relay.run_in_transaction(retention.purge_finished_auth_rows)
+    left = [row["nonce"] for row in await arc.pgdb.fetch("SELECT nonce FROM _mfa_challenges")]
+    check("finished sign-in challenges go too", left == ["live"], left)
+
 
 run_checks(main)
