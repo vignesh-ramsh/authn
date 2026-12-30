@@ -5,6 +5,7 @@ import secrets
 
 import arc
 from arc.testing import http_client, run_arc, run_checks
+from pgdb.validation import ValidationError
 
 PASSWORD = "Corr3ct-horse-" + secrets.token_hex(6)
 
@@ -35,9 +36,9 @@ async def recorded(client, id):
 async def rules(check):
     got = [
         await save_user(email="a@example.com"),
-        *[await save_user(email="a@example.com", username=name) for name in (None, " ", "a b", "a@b", "cron:x", "Guest", "system")],
+        *[await save_user(email="a@example.com", username=name) for name in (None, " ", "a b", "a@b", "cron:x", "josé", "r\u0430vi", "ravi\u200b", ".ravi", "Guest", "system")],
     ]
-    wanted = ["username_required"] * 3 + ["invalid_username"] * 3 + ["reserved_username"] * 2
+    wanted = ["username_required"] * 3 + ["invalid_username"] * 7 + ["reserved_username"] * 2
     check("a new user needs a proper username", got == wanted, got)
     try:
         await arc.relay.save_many("_users", [{"email": "bulk@example.com", "password_hash": "x"}])
@@ -52,6 +53,29 @@ async def rules(check):
     check("it can't be changed or removed", got == ["username_fixed"] * 3, got)
     saved = await save_user(id=row["id"], username="KIM", full_name="Kim")
     check("a form that sends it back unchanged is fine", saved["username"] == "kim" and saved["full_name"] == "Kim", saved)
+
+
+async def emails(check):
+    got = [await save_user(email=email, username="mia") for email in ("mi\u0430@example.com", "mia@b\u00fccher.de", "mia\u200b@example.com")]
+    check("an email has plain characters only", got == ["invalid_email"] * 3, got)
+    password = await arc.authn.hash_password(PASSWORD)
+    row = await arc.relay.save("_users", {"username": "mia", "email": " Mia+Work@Example.com ", "password_hash": password, "status": "Active", "full_name": "மியா"}, output=["email", "full_name"])
+    check("it is saved in small letters, + is fine, and a full name may be in any language", (row["email"], row["full_name"]) == ("mia+work@example.com", "மியா"), row)
+    async with http_client() as client:
+        got = [(await client.post("/login", json={**who, "password": PASSWORD})).status_code for who in ({"email": "MIA+work@example.com"}, {"username": "Mia"})]
+    check("either one signs in, however it is typed", got == [200, 200], got)
+    try:
+        got = await save_user(email="no-address", username="nora")
+    except ValidationError as refused:
+        got = refused.public_message
+    check("what is no address at all is still refused", "not a valid email" in str(got), got)
+
+    old = await arc.pgdb.fetch_val("INSERT INTO _users (username, email, password_hash, has_roles) VALUES ('jose', 'José@example.com', 'x', '[]'::jsonb) RETURNING id")
+    got = await save_user(id=old, email="José@example.com", full_name="José")
+    check("an address from before the rule can be sent back unchanged", got["full_name"] == "José", got)
+    got = await save_user(id=old, email="josé2@example.com")
+    check("but not changed to another such one", got == "invalid_email", got)
+    await arc.pgdb.execute("DELETE FROM _users WHERE id = $1", old)
 
 
 async def moving(check):
@@ -111,7 +135,7 @@ async def moving(check):
 
 
 async def main(check):
-    for part in (rules, moving):
+    for part in (rules, emails, moving):
         await part(check)
 
 

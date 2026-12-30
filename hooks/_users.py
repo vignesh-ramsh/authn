@@ -15,6 +15,7 @@ import asyncio
 import arc
 
 from authn import RESERVED_USERNAMES
+from authn._names import email_problem, username_problem
 
 
 @arc.relay.validate
@@ -30,12 +31,13 @@ async def check_username(ctx):
     leave them naming nobody, or whoever takes the name next. Someone without one (an account from before it was
     required) may still be given one.
 
-    Lowercased the same way `email` is (auth_api.login), so "JohnDoe" and "johndoe" are one name. No `@` and no `:`,
-    so it can never read as somebody's email address or as `cron:<task>` / `cli:<user>`, which are recorded in the
-    same columns."""
+    Saved in small letters, so "JohnDoe" and "johndoe" are one name. Which characters it may have: authn/_names.py.
+    `@` and `:` are not among them, so it can never read as somebody's email address or as `cron:<task>` /
+    `cli:<user>`, which are recorded in the same columns."""
     if "username" not in ctx.payload and not ctx.doc._is_new:
         return
-    username = (ctx.payload.get("username") or "").strip().lower()
+    typed = (ctx.payload.get("username") or "").strip()
+    username = typed.lower()
     current = None if ctx.old is None else ctx.old.get("username")
     if current is not None:
         if username != current:
@@ -46,15 +48,28 @@ async def check_username(ctx):
         if not ctx.doc._is_new and ctx.payload["username"] is None:
             return  # a form that sends every field back, for an account that has none yet
         arc.relay.throw("Username is required.", code="username_required")
-    if any(ch.isspace() for ch in username):
-        arc.relay.throw("Username cannot contain whitespace.", code="invalid_username")
-    if "@" in username or ":" in username:
-        arc.relay.throw("Username cannot contain '@' or ':'.", code="invalid_username")
+    problem = username_problem(typed)
+    if problem:
+        arc.relay.throw(problem, code="invalid_username")
     if username in RESERVED_USERNAMES:
         arc.relay.throw(
             f"'{username}' is a reserved username and cannot be used.", code="reserved_username"
         )
     ctx.payload["username"] = username
+
+
+@arc.relay.validate
+async def check_email(ctx):
+    """An email is saved in small letters, as signing in looks for it, whoever saves it. Its characters: authn/_names.py.
+    An address from before this rule may be sent back unchanged, or its owner's other details could not be saved."""
+    email = ctx.payload.get("email")
+    if not isinstance(email, str) or (ctx.old is not None and email == ctx.old.get("email")):
+        return  # a missing one is pgdb's to refuse
+    email = email.strip()
+    problem = email_problem(email)
+    if problem:
+        arc.relay.throw(problem, code="invalid_email")
+    ctx.payload["email"] = email.lower()
 
 
 @arc.relay.after_save

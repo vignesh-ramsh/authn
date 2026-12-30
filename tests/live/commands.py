@@ -45,7 +45,7 @@ async def creating(check):
     refused = {
         "username 'new' already exists": ("NEW", "other@example.com"),
         "email 'new@example.com' already exists": ("other", "new@example.com"),
-        "@": ("a@b", "other@example.com"),
+        "letters a-z": ("a@b", "other@example.com"),
         "reserved": ("admin", "other@example.com"),
     }
     for reason, (username, email) in refused.items():

@@ -9,6 +9,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
+from ._names import username_from_email
+
 #: `_users.username`'s own length
 _MAX_LENGTH = 32
 
@@ -21,13 +23,13 @@ _TABLE_TIMEOUT = 3600.0
 
 
 def propose(users: Iterable[dict], taken: Iterable[str], reserved: Iterable[str]) -> dict[Any, str]:
-    """{user id: username} for `users`: the part of their email before the `@`, with a number behind it when that is
-    reserved or somebody has it already (`ann`, `ann2`, `ann3`)."""
+    """{user id: username} for `users`: the part of their email before the `@`, as far as a username may have it,
+    with a number behind it when that is reserved or somebody has it already (`ann`, `ann2`, `ann3`)."""
     used = {*taken, *reserved}
     names: dict[Any, str] = {}
     for user in users:
-        wanted = "".join(ch for ch in user["email"].split("@")[0].lower() if ch != ":" and not ch.isspace()) or "user"
-        name, number = wanted[:_MAX_LENGTH], 2
+        wanted = username_from_email(user["email"])
+        name, number = wanted[:_MAX_LENGTH].rstrip("._-"), 2
         while name in used:
             name = f"{wanted[: _MAX_LENGTH - len(str(number))]}{number}"
             number += 1
