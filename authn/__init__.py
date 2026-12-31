@@ -213,13 +213,18 @@ class Identity:
     #: Who relay records for what this person does (created_by, the audit trail, a file's owner). None only for an
     #: account made before usernames were required (`arc authn fill-usernames`): the email is recorded then.
     username: str | None = None
+    full_name: str | None = None
+
+
+#: What resolve_identity reads off `_users`, for a session and an access key alike.
+_IDENTITY_USER_FIELDS = ["id", "username", "email", "full_name", "has_roles", "status", "allowed_ips"]
 
 
 def _cached_identity(raw: Any) -> dict | None:
-    """A cached session or access key. An entry written before usernames were part of it counts as not cached, so
-    the username is read from the database instead of being missing for as long as the session lives."""
+    """A cached session or access key. An entry written before the names were part of it counts as not cached, so
+    they are read from the database instead of being missing for as long as the session lives."""
     cached = arc.codec.decode(raw) if raw else None
-    return cached if cached and "username" in cached else None
+    return cached if cached and "username" in cached and "full_name" in cached else None
 
 
 def _get_header(scope: dict, name: bytes) -> bytes | None:
@@ -588,6 +593,7 @@ class AuthnProvider:
         user_id: str,
         username: str | None,
         email: str,
+        full_name: str | None,
         roles: list[str],
         status: str,
         allowed_ips: list[str] | None,
@@ -603,6 +609,7 @@ class AuthnProvider:
                         "user_id": user_id,
                         "username": username,
                         "email": email,
+                        "full_name": full_name,
                         "roles": roles,
                         "status": status,
                         "allowed_ips": allowed_ips,
@@ -689,6 +696,7 @@ class AuthnProvider:
         user_id: str,
         username: str | None,
         email: str,
+        full_name: str | None,
         roles: list[str],
         status: str,
         allowed_ips: list[str] | None,
@@ -711,6 +719,7 @@ class AuthnProvider:
                         "user_id": user_id,
                         "username": username,
                         "email": email,
+                        "full_name": full_name,
                         "roles": roles,
                         "status": status,
                         "allowed_ips": allowed_ips,
@@ -1156,6 +1165,7 @@ class AuthnProvider:
                 user_id=cached["user_id"],
                 username=cached["username"],
                 email=cached["email"],
+                full_name=cached.get("full_name"),
                 roles=cached["roles"],
                 auth_method="session",
             )
@@ -1171,7 +1181,7 @@ class AuthnProvider:
             return None
 
         user = await arc.relay.get(
-            "_users", session["user"], ["id", "username", "email", "has_roles", "status", "allowed_ips"]
+            "_users", session["user"], _IDENTITY_USER_FIELDS
         )
         if user is None:
             return None
@@ -1191,6 +1201,7 @@ class AuthnProvider:
             user_id=user_id,
             username=user["username"],
             email=user["email"],
+            full_name=user["full_name"],
             roles=roles,
             status=user["status"],
             allowed_ips=user.get("allowed_ips"),
@@ -1201,7 +1212,12 @@ class AuthnProvider:
             return None
         await self._touch_session(token_hash)
         return Identity(
-            user_id=user_id, username=user["username"], email=user["email"], roles=roles, auth_method="session"
+            user_id=user_id,
+            username=user["username"],
+            email=user["email"],
+            full_name=user["full_name"],
+            roles=roles,
+            auth_method="session",
         )
 
     async def _resolve_api_key(self, api_key_header: bytes, scope: dict) -> Identity | None:
@@ -1226,6 +1242,7 @@ class AuthnProvider:
                 user_id=cached["user_id"],
                 username=cached["username"],
                 email=cached["email"],
+                full_name=cached.get("full_name"),
                 roles=cached["roles"],
                 auth_method="api_key",
             )
@@ -1243,7 +1260,7 @@ class AuthnProvider:
             return None
 
         user = await arc.relay.get(
-            "_users", access_key["user"], ["id", "username", "email", "has_roles", "status", "allowed_ips"]
+            "_users", access_key["user"], _IDENTITY_USER_FIELDS
         )
         if user is None:
             return None
@@ -1264,6 +1281,7 @@ class AuthnProvider:
             user_id=str(user["id"]),
             username=user["username"],
             email=user["email"],
+            full_name=user["full_name"],
             roles=roles,
             status=user["status"],
             allowed_ips=allowed_ips,
@@ -1276,7 +1294,12 @@ class AuthnProvider:
         if user["status"] != "Active" or not self._authorize(allowed_ips, scope):
             return None
         return Identity(
-            user_id=str(user["id"]), username=user["username"], email=user["email"], roles=roles, auth_method="api_key"
+            user_id=str(user["id"]),
+            username=user["username"],
+            email=user["email"],
+            full_name=user["full_name"],
+            roles=roles,
+            auth_method="api_key",
         )
 
 

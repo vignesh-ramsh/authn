@@ -6,7 +6,7 @@ owns a file or a saved view): every new user has one, and it never changes once 
 
 Also: cache invalidation for authn's session/access-key caches (see
 authn/__init__.py's module docstring) — those caches hold a snapshot of
-username/has_roles/status/allowed_ips, so a change to any of those on a user has to
+username/email/full_name/has_roles/status/allowed_ips, so a change to any of those on a user has to
 invalidate every cache entry for that user, or a revoked role (etc.) stays
 silently honored until the cache entry's TTL expires."""
 
@@ -81,7 +81,7 @@ async def invalidate_cache_on_change(ctx):
         await arc.authn.invalidate_user_cache(ctx.new["id"])
 
 
-_CACHED_FIELDS = ("username", "has_roles", "status", "allowed_ips")
+_CACHED_FIELDS = ("username", "email", "full_name", "has_roles", "status", "allowed_ips")
 _COMMIT_CLEAR_ATTEMPTS = 3
 
 
