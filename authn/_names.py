@@ -30,8 +30,3 @@ def email_problem(email: str) -> str | None:
     if not _EMAIL_DOMAIN.fullmatch(domain):
         return "After the @, an email can have only the letters a-z, numbers, - and ."
     return None
-
-
-def username_from_email(email: str) -> str:
-    """The part before the `@`, less what a username can't have; "user" when nothing is left."""
-    return re.sub(r"[^a-z0-9._-]", "", email.split("@")[0].lower()).strip("._-") or "user"

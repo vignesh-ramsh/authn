@@ -211,7 +211,7 @@ class Identity:
     roles: list[str]
     auth_method: Literal["session", "api_key"]
     #: Who relay records for what this person does (created_by, the audit trail, a file's owner). None only for an
-    #: account made before usernames were required (`arc authn fill-usernames`): the email is recorded then.
+    #: account made before usernames were required: the email is recorded then.
     username: str | None = None
     full_name: str | None = None
 

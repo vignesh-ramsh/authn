@@ -36,9 +36,7 @@ from pgdb.validation import ValidationError
 
 from authn import (
     PasswordPolicyError,
-    RESERVED_USERNAMES,
     SUPERUSER_ROLE_NAME,
-    usernames,
     validate_password_strength,
 )
 
@@ -382,63 +380,6 @@ def list_users(
             )
         console.print(table)
         console.print(f"[dim]{len(users)} user(s)[/dim]")
-
-    with _friendly_errors():
-        _run(_do())
-
-
-@app.command(name="fill-usernames")
-def fill_usernames(yes: bool = typer.Option(False, "--yes", "-y")) -> None:
-    """Give every user without a username one, made from the part of their email before the '@'. Shows the list and
-    asks before saving. For a project from before usernames were required; follow it with convert-records."""
-
-    async def _do() -> None:
-        users = await arc.relay.list("_users", fields=["id", "username", "email"], order_by=["email"], limit=None)
-        missing = [u for u in users if not u["username"]]
-        if not missing:
-            console.print("[dim]every user has a username.[/dim]")
-            return
-        names = usernames.propose(missing, [u["username"] for u in users if u["username"]], RESERVED_USERNAMES)
-        table = Table("Email", "New username")
-        for u in missing:
-            table.add_row(u["email"], names[u["id"]])
-        console.print(table)
-        console.print(f"About to give {len(missing)} user(s) a username. A username can't be changed afterwards.")
-        _confirm_or_abort(yes)
-        for u in missing:
-            await arc.relay.save("_users", {"id": u["id"], "username": names[u["id"]]})
-        console.print(f"[bold green]{len(missing)} username(s) saved.[/bold green]")
-
-    with _friendly_errors():
-        _run(_do())
-
-
-@app.command(name="convert-records")
-def convert_records(yes: bool = typer.Option(False, "--yes", "-y")) -> None:
-    """Replace the email with the username wherever the database says who did something: created_by, updated_by, the
-    audit trail, the Trash, background jobs and saved views. Shows how many rows and asks first; every table or none.
-
-    Take a backup first (`arc backup`), and stop the server and the workers: the tables are locked meanwhile."""
-
-    async def _do() -> None:
-        async with arc.pgdb.acquire() as conn:
-            without = await conn.fetchval("SELECT count(*) FROM _users WHERE username IS NULL")
-            if without:
-                err_console.print(f"{without} user(s) have no username yet. Run `arc authn fill-usernames` first.")
-                raise typer.Exit(code=1)
-            counts = await usernames.count_records(conn)
-            if not counts:
-                console.print("[dim]nothing to convert.[/dim]")
-                return
-            table = Table("Table", "Rows")
-            for name, count in counts.items():
-                table.add_row(name, f"{count:,}")
-            console.print(table)
-            console.print(f"About to change {sum(counts.values()):,} row(s) in {len(counts)} table(s).")
-            _confirm_or_abort(yes)
-            async with conn.transaction():
-                changed = await usernames.convert_records(conn)
-        console.print(f"[bold green]changed {sum(changed.values()):,} row(s).[/bold green]")
 
     with _friendly_errors():
         _run(_do())
